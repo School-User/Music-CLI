@@ -1,6 +1,6 @@
 {
   "name": "music-cli",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Music CLI: download your YouTube, SoundCloud, and Spotify libraries to your computer and play them offline, all from your terminal. A themeable remake of soundcli.",
   "type": "module",
   "bin": {
