@@ -1,4 +1,4 @@
-import { promises as fs, writeFileSync, mkdirSync } from "node:fs";
+import { promises as fs, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { queueFile } from "../config/paths";
 import type { Library } from "../library/library";
@@ -20,9 +20,32 @@ export interface PersistedItem {
   unverifiedMatch?: boolean;
 }
 
+/** A track that failed for good: how often in a row, when last, and why. */
+export interface DeadTrack {
+  fails: number;
+  last: number;
+  error: string;
+}
+
 interface QueueSnapshot {
   version: 1;
   items: PersistedItem[];
+  /** Absent in a file written before the pacing budget was saved. */
+  youtubeStarts?: number[];
+  dead?: Record<string, DeadTrack>;
+}
+
+/** What a saved queue brings back. */
+export interface SavedQueue {
+  items: PersistedItem[];
+  /**
+   * When recent YouTube-backed downloads started. Saved so the pacing budget
+   * outlives the process: otherwise every `music-cli add` and every relaunch
+   * would open with a full burst.
+   */
+  youtubeStarts: number[];
+  /** Tracks that failed for good, by library id (see the queue's `dead`). */
+  dead?: Record<string, DeadTrack>;
 }
 
 /**
@@ -79,30 +102,70 @@ export function restorableItems(
   );
 }
 
-export async function saveQueue(items: QueueItem[]): Promise<void> {
-  const snapshot: QueueSnapshot = { version: 1, items: snapshotItems(items) };
-  await fs.mkdir(path.dirname(queueFile), { recursive: true });
-  const tmp = `${queueFile}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8");
-  await fs.rename(tmp, queueFile);
+function snapshot(items: QueueItem[], rest: Omit<SavedQueue, "items">): string {
+  const all: QueueSnapshot = { version: 1, items: snapshotItems(items), ...rest };
+  return JSON.stringify(all, null, 2);
 }
 
-/** Synchronous save for app quit, so a partial download survives even on exit. */
-export function saveQueueSync(items: QueueItem[]): void {
-  const snapshot: QueueSnapshot = { version: 1, items: snapshotItems(items) };
-  mkdirSync(path.dirname(queueFile), { recursive: true });
-  writeFileSync(queueFile, JSON.stringify(snapshot, null, 2), "utf8");
+export async function saveQueue(
+  items: QueueItem[],
+  rest: Omit<SavedQueue, "items">,
+  /** Asked once the write is ready to go into place. */
+  wanted: () => boolean = () => true,
+  file: string = queueFile,
+): Promise<void> {
+  // The suite runs real queues, and every one of them would otherwise
+  // overwrite the user's own saved queue with its fixtures.
+  if (process.env.VITEST && file === queueFile) return;
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await fs.writeFile(tmp, snapshot(items, rest), "utf8");
+  // The write at quit may have happened while this one was on its way (see
+  // saveQueueSync): an older one never goes over it.
+  if (!wanted()) return;
+  await fs.rename(tmp, file);
 }
 
-export async function loadQueue(): Promise<PersistedItem[]> {
+/**
+ * Synchronous save for app quit, so a partial download survives even on exit.
+ * Written beside the queue and renamed over it: a run killed part-way through
+ * this write leaves the last complete save, where half a file would read as
+ * an empty queue.
+ */
+export function saveQueueSync(
+  items: QueueItem[],
+  rest: Omit<SavedQueue, "items">,
+  file: string = queueFile,
+): void {
+  // Only the user's own queue is off limits to the suite (see saveQueue).
+  if (process.env.VITEST && file === queueFile) return;
+  mkdirSync(path.dirname(file), { recursive: true });
+  const text = snapshot(items, rest);
+  try {
+    const tmp = `${file}.quit.tmp`;
+    writeFileSync(tmp, text, "utf8");
+    renameSync(tmp, file);
+  } catch {
+    // Windows refuses the rename while a scanner has the file open. A save
+    // written in place still beats no save at all on the way out.
+    writeFileSync(file, text, "utf8");
+  }
+}
+
+export async function loadQueue(): Promise<SavedQueue> {
   try {
     const raw = await fs.readFile(queueFile, "utf8");
     const parsed = JSON.parse(raw) as QueueSnapshot;
     if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) {
-      return parsed.items;
+      const starts = parsed.youtubeStarts;
+      return {
+        items: parsed.items,
+        youtubeStarts: Array.isArray(starts) ? starts : [],
+        dead: parsed.dead,
+      };
     }
   } catch {
     // missing or invalid: nothing to restore
   }
-  return [];
+  return { items: [], youtubeStarts: [] };
 }

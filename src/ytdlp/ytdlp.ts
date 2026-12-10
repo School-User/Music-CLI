@@ -3,9 +3,11 @@ import { execa } from "execa";
 import { ffmpegPath, jsRuntimeArgs, toolEnv } from "../bin/binaries";
 import { resolvedYtDlpPath } from "../bin/ytdlp-fetch";
 import type { Config } from "../config/config";
+import { isHiccup } from "../download/reason";
 import {
   mediaFormatArgs,
   cookieArgs,
+  audioFormatArgs,
   outputTemplate,
   outputTemplateFixed,
   outputTemplateInFolder,
@@ -82,6 +84,10 @@ export interface YtCollection {
   id?: string;
   title?: string;
   uploader?: string;
+  /** The channel a YouTube listing belongs to. */
+  channelId?: string;
+  /** Which extractor answered, e.g. "SoundcloudUser" for a profile's feeds. */
+  extractorKey?: string;
   entries: YtEntry[];
 }
 
@@ -89,7 +95,11 @@ function toEntry(e: Record<string, unknown>): YtEntry {
   return {
     id: String(e.id ?? ""),
     title: String(e.title ?? e.id ?? "Untitled"),
-    url: (e.url as string) ?? (e.webpage_url as string) ?? undefined,
+    // A fully resolved item reports the stream of the format yt-dlp picked as
+    // `url` and its page as `webpage_url`; a listed entry carries only `url`,
+    // its own link. The page is the one to download from: the stream is
+    // signed, expires, and knows nothing of the song's name, artist or id.
+    url: (e.webpage_url as string) ?? (e.url as string) ?? undefined,
     uploader:
       (e.uploader as string) ?? (e.uploader_id as string) ?? undefined,
     duration: typeof e.duration === "number" ? e.duration : undefined,
@@ -111,14 +121,21 @@ export async function enumerate(
   args.push(url);
 
   let stdout: string;
-  try {
-    ({ stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv() }));
-  } catch (e) {
-    // Surface yt-dlp's own "ERROR: ..." line instead of the raw execa dump.
-    const err = e as { stderr?: string };
-    const match = err.stderr?.match(/ERROR:\s*(.+)/);
-    if (match) throw new Error(match[1]?.trim());
-    throw e;
+  // A site answers the odd page with a server error, and yt-dlp retries few
+  // of them: left alone, one blip fails a whole likes feed. Three tries.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      ({ stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv() }));
+      break;
+    } catch (e) {
+      // Surface yt-dlp's own "ERROR: ..." line instead of the raw execa dump.
+      const err = e as { stderr?: string };
+      const message = err.stderr?.match(/ERROR:\s*(.+)/)?.[1]?.trim();
+      if (!message) throw e;
+      if (attempt >= 2 || !isHiccup(message)) throw new Error(message);
+      const baseMs = Number(process.env.SOUNDCLI_RETRY_BASE_MS ?? 500);
+      await new Promise((r) => setTimeout(r, baseMs * (attempt + 1)));
+    }
   }
   const data = JSON.parse(stdout) as Record<string, unknown>;
   const entries = data.entries;
@@ -127,6 +144,8 @@ export async function enumerate(
       id: data.id as string | undefined,
       title: data.title as string | undefined,
       uploader: (data.uploader as string) ?? (data.uploader_id as string),
+      channelId: data.channel_id as string | undefined,
+      extractorKey: data.extractor_key as string | undefined,
       entries: entries
         .filter((e): e is Record<string, unknown> => Boolean(e))
         .map(toEntry),
@@ -154,28 +173,59 @@ export interface DownloadParams {
   playlistName?: string;
   /** Normalized handle owning this collection (its folder segment). */
   owner?: string;
+  /** The plain file name is another track's: put the id in this one's. */
+  distinct?: boolean;
   /** Abort the download (kills the yt-dlp child process). */
   signal?: AbortSignal;
 }
 
+/** Why the whole queue parked, so the banner can say which rather than guess. */
+export type StopReason = "ratelimited" | "botgate";
+
 export interface DownloadResult {
   status: "downloaded" | "already" | "canceled" | "ratelimited";
   meta?: TrackMeta;
+  /** Set with status "ratelimited". */
+  reason?: StopReason;
+  /** Set with status "ratelimited": what the platform said, for the log. */
+  detail?: string;
 }
 
-/** Whether an error looks like the platform rate-limiting / bot-gating us. */
+/**
+ * Whether an error is the platform holding the whole connection back, rather
+ * than one track being unplayable. Throttling and the bot gate both land here:
+ * they are about this machine, not this song, so marching on would just fail
+ * every remaining track in turn.
+ *
+ * The age gate is deliberately excluded. "Sign in to confirm your age" reads
+ * almost identically to "Sign in to confirm you're not a bot", and matching
+ * both on "sign in to confirm" meant one age-restricted video stopped every
+ * other download in the playlist and reported itself as throttling. Age
+ * restriction is a permanent property of a single video, so it fails its own
+ * row and the queue keeps going (see isPermanentTrackError).
+ */
 export function isRateLimitError(text: string): boolean {
-  return /HTTP Error 429|Too Many Requests|rate.?limit|sign in to confirm|not a bot|temporarily blocked/i.test(
-    text,
-  );
+  return stopReasonFor(text) !== null;
 }
+
+/** Which of the two it is, for a banner that names the cause. */
+export function stopReasonFor(text: string): StopReason | null {
+  if (/not a bot/i.test(text)) return "botgate";
+  // YouTube's soft limit wears a dead track's words: "Video unavailable. This
+  // content isn't available, try again later".
+  if (/HTTP Error 429|Too Many Requests|rate.?limit|temporarily blocked|try again later/i.test(text))
+    return "ratelimited";
+  return null;
+}
+
 
 /** Download a single track with yt-dlp, streaming progress as it runs. */
 export async function downloadTrack(
   params: DownloadParams,
   onProgress?: (p: DownloadProgress) => void,
 ): Promise<DownloadResult> {
-  const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
+  const { url, config, sourceLabel, fixedStem, playlistName, owner, distinct } =
+    params;
 
   const outTpl = fixedStem
     ? outputTemplateFixed(
@@ -185,8 +235,14 @@ export async function downloadTrack(
         fixedStem,
       )
     : playlistName
-      ? outputTemplateInFolder(config.libraryDir, sourceLabel, playlistName, owner)
-      : outputTemplate(config.libraryDir, sourceLabel, owner);
+      ? outputTemplateInFolder(
+          config.libraryDir,
+          sourceLabel,
+          playlistName,
+          owner,
+          distinct,
+        )
+      : outputTemplate(config.libraryDir, sourceLabel, owner, distinct);
 
   const progTpl =
     "download:SCPROG\t%(progress.status)s\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s";
@@ -217,7 +273,9 @@ export async function downloadTrack(
     "--embed-metadata",
     "--embed-thumbnail",
     ...cookieArgs(config.cookiesFromBrowser),
-    ...mediaFormatArgs(config.downloadVideo),
+    ...(config.downloadVideo
+      ? mediaFormatArgs(true)
+      : audioFormatArgs(config.audioFormat)),
     "-o",
     outTpl,
     "--progress-template",
@@ -279,7 +337,8 @@ export async function downloadTrack(
   }
   if (result.exitCode !== 0) {
     const msg = errLines.slice(-5).join(" | ");
-    if (isRateLimitError(msg)) return { status: "ratelimited" };
+    const stop = stopReasonFor(msg);
+    if (stop) return { status: "ratelimited", reason: stop, detail: msg };
     throw new Error(`yt-dlp failed (exit ${result.exitCode}): ${msg}`);
   }
   if (meta) {

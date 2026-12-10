@@ -58,10 +58,31 @@ async function main(): Promise<void> {
   }
 
   if (command.kind === "invalid") {
-    console.error(`unknown argument: ${command.arg}\n`);
+    console.error(`${command.why ?? `unknown argument: ${command.arg}`}\n`);
     console.error(HELP_TEXT);
-    process.exitCode = 1;
+    process.exitCode = command.in ? 2 : 1;
     return;
+  }
+
+  if (
+    command.kind === "add" ||
+    command.kind === "watch" ||
+    command.kind === "unwatch" ||
+    command.kind === "sync"
+  ) {
+    // No dashboard: nothing on this path may touch the alternate screen.
+    // Force-exit like the dashboard does, so a dangling handle can't hold the
+    // caller's script open.
+    const headless = await import("./cli/headless");
+    process.exit(
+      await (command.kind === "add"
+        ? headless.runAdd(command)
+        : command.kind === "watch"
+          ? headless.runWatch(command)
+          : command.kind === "unwatch"
+            ? headless.runUnwatch(command)
+            : headless.runSync(command)),
+    );
   }
 
   // Run the dashboard in the alternate screen so it updates in place like a

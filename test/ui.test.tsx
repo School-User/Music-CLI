@@ -1,5 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render } from "ink-testing-library";
+import * as ytdlp from "../src/ytdlp/ytdlp";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ReactNode } from "react";
 import { Box } from "ink";
 import { StoreContext, type Store } from "../src/ui/store";
@@ -15,6 +19,7 @@ import { Download, PlaylistPicker } from "../src/ui/sections/Download";
 import { Playlists } from "../src/ui/sections/Playlists";
 import { History as HistorySection } from "../src/ui/sections/History";
 import { Settings } from "../src/ui/sections/Settings";
+import { ICON } from "../src/ui/theme";
 import { Sidebar } from "../src/ui/components/Sidebar";
 import { SongList } from "../src/ui/components/SongList";
 import { TextField } from "../src/ui/components/TextField";
@@ -103,11 +108,14 @@ describe("single-page sections render", () => {
     expect(frame).toContain("YouTube");
   });
 
-  it("settings shows the music folder", () => {
+  it("settings shows the music folder and the format", () => {
     const store = makeStore();
     const { lastFrame } = render(wrap(<Settings />, store));
     const frame = lastFrame() ?? "";
-    expect(frame).toContain("Music folder");
+    expect(frame).toContain("Open music folder");
+    expect(frame).toMatch(/Format\s+m4a/);
+    // Converting lives behind the Format row now, not on a row of its own.
+    expect(frame).not.toContain("Convert library");
   });
 
   it("settings shows values inline after the label column", () => {
@@ -184,6 +192,27 @@ describe("single-page sections render", () => {
     expect(lines.length).toBe(2);
     expect(lines.some((l) => l.includes("Sample Title"))).toBe(true);
     expect(lines.some((l) => l.includes("Sample Title") && l.includes("xxplaceholderxx"))).toBe(false);
+  });
+
+  it("shows a spinner instead of the word while there is no estimate", () => {
+    // Only pending rows: the queue is active but has no rate to extrapolate
+    // from yet, which is exactly when it used to print "estimating…".
+    const items: QueueItem[] = [
+      {
+        id: "q1",
+        source: "youtube",
+        sourceLabel: "YouTube",
+        track: { id: "t1", title: "Song one", downloadUrl: "x" },
+        status: "pending",
+        percent: 0,
+      },
+    ];
+    const { lastFrame } = render(
+      wrap(<Download />, makeStore({ queue: asQueue(new FakeQueue(items)) })),
+    );
+    const frame = lastFrame() ?? "";
+    expect(frame).not.toContain("estimating");
+    expect(frame).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
   });
 
   it("download queue stays within the body on a squashed terminal", () => {
@@ -268,6 +297,35 @@ describe("single-page sections render", () => {
     expect(got).toEqual(["t1"]);
   });
 
+  it("SongList deletes the cursor row, not the playing song", async () => {
+    const got: string[] = [];
+    const { stdin } = render(
+      wrap(
+        <SongList
+          groups={[
+            {
+              items: [
+                { value: "t1", title: "Song one" },
+                { value: "t2", title: "Song two" },
+              ],
+            },
+          ]}
+          playingId="t1"
+          focused
+          onSelect={() => {}}
+          onDelete={(v) => got.push(v)}
+        />,
+        makeStore(),
+      ),
+    );
+    await tick();
+    stdin.write(DOWN); // cursor moves off the playing song
+    await tick();
+    stdin.write("d");
+    await tick();
+    expect(got).toEqual(["t2"]);
+  });
+
   it("library shows a y/esc confirm before deleting, esc keeps the song", async () => {
     const store = makeStore({ library: makeFakeLibrary() });
     const { stdin, lastFrame } = render(wrap(<LibrarySection />, store));
@@ -310,38 +368,35 @@ describe("single-page sections render", () => {
     expect(lines.length).toBeLessThanOrEqual(3);
   });
 
-  it("SongList keeps the active section header visible on short terminals", async () => {
+  it("SongList scrolls a grouped list per row, like a flat one (header scrolls off)", async () => {
+    // A titled group must window exactly like a flat list: the section header
+    // is not pinned, so once the cursor moves past it the header scrolls off
+    // the top one row at a time (no freeze-then-jump). height = listRows 4.
     const groups = [
       {
-        title: "SoundCloud · 2",
-        items: [
-          { value: "sc1", title: "SC One" },
-          { value: "sc2", title: "SC Two" },
-        ],
-      },
-      {
-        title: "Spotify · 3",
-        items: [
-          { value: "sp1", title: "Playlist - Solstice Arc" },
-          { value: "sp2", title: "Playlist - Marrow Fields" },
-          { value: "sp3", title: "My Mix - Vantablue" },
-        ],
+        title: "Src",
+        items: Array.from({ length: 10 }, (_, i) => ({
+          value: `r${i}`,
+          title: `Row${String(i).padStart(2, "0")}`,
+        })),
       },
     ];
     const { stdin, lastFrame } = render(
       wrap(
         <SongList groups={groups} focused reserveRows={0} onSelect={() => {}} />,
-        makeStore({ listRows: 3 }),
+        makeStore({ listRows: 4 }),
       ),
     );
     await tick();
-    for (let i = 0; i < 3; i++) {
+    // Two rows down (cursor on Row02): the window has advanced one row per
+    // step, so the header has scrolled off and the next row is now in view.
+    for (let i = 0; i < 2; i++) {
       stdin.write(DOWN);
       await tick();
     }
     const frame = lastFrame() ?? "";
-    expect(frame).toContain("Spotify");
-    expect(frame).toContain("Marrow Fields");
+    expect(frame).not.toContain("Src"); // header no longer pinned on screen
+    expect(frame).toContain("Row03"); // window tracked the cursor smoothly
   });
 
   it("numbers item rows when `numbered` is set", () => {
@@ -409,23 +464,349 @@ describe("single-page sections render", () => {
     await tick();
     expect(got.at(-1)).toBe("xabcz");
   });
+
+  it("TextField collapses a multi-line bracketed paste to one line", async () => {
+    const got: string[] = [];
+    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
+    await tick();
+    // A terminal paste arrives as one chunk: markers around raw newlines.
+    stdin.write(`${ESC}[200~alpha\r\nbeta\ngamma${ESC}[201~`);
+    await tick();
+    expect(got.at(-1)).toBe("alphabetagamma");
+  });
+
+  it("TextField jumps words on Ctrl+arrows", async () => {
+    const got: string[] = [];
+    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
+    await tick();
+    stdin.write("one two");
+    await tick();
+    stdin.write(`${ESC}[1;5D`); // Ctrl+Left
+    await tick();
+    stdin.write("x"); // lands before "two" only if the word jump happened
+    await tick();
+    expect(got.at(-1)).toBe("one xtwo");
+  });
+
+  it("TextField forward-deletes on Delete", async () => {
+    const got: string[] = [];
+    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
+    await tick();
+    stdin.write("abc");
+    await tick();
+    stdin.write(HOME);
+    await tick();
+    stdin.write(`${ESC}[3~`); // Delete key
+    await tick();
+    expect(got.at(-1)).toBe("bc");
+  });
+});
+
+/** Walk the settings menu to a row by its label, so added rows never break it. */
+async function openMenuRow(
+  stdin: { write: (s: string) => void },
+  lastFrame: () => string | undefined,
+  label: string,
+) {
+  await tick();
+  for (
+    let i = 0;
+    i < 20 && !(lastFrame() ?? "").includes(`${ICON.pointer} ${label}`);
+    i++
+  ) {
+    stdin.write(DOWN);
+    await tick();
+  }
+  stdin.write("\r");
+  await tick();
+}
+
+describe("settings format", () => {
+  /** Placeholder tracks are all .mp3, so m4a and opus both have work to do. */
+  const withSongs = (saved: string[] = []) =>
+    makeStore({
+      library: makeFakeLibrary(),
+      setConfig: (c) => saved.push(c.audioFormat ?? ""),
+    });
+
+  it("opens on the current format and marks it", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs()));
+    await openMenuRow(stdin, lastFrame, "Format");
+    const frame = lastFrame() ?? "";
+    expect(frame).toContain(`${ICON.pointer} m4a`);
+    expect(frame).toMatch(/m4a .*current/);
+  });
+
+  it("saves straight away when no song would change", async () => {
+    const saved: string[] = [];
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs(saved)));
+    await openMenuRow(stdin, lastFrame, "Format");
+    stdin.write(DOWN); // m4a -> mp3, and every placeholder track is mp3
+    await tick();
+    stdin.write("\r");
+    await tick();
+    const frame = lastFrame() ?? "";
+    expect(saved).toEqual(["mp3"]);
+    expect(frame).toContain("Saved. New downloads will be mp3.");
+    expect(frame).not.toContain("Switch to");
+  });
+
+  it("asks whether to convert the songs when switching formats", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs()));
+    await openMenuRow(stdin, lastFrame, "Format");
+    stdin.write(DOWN);
+    await tick();
+    stdin.write(DOWN); // opus
+    await tick();
+    stdin.write("\r");
+    await tick();
+    const frame = lastFrame() ?? "";
+    expect(frame).toContain("Switch to opus?");
+    expect(frame).toContain("New downloads only");
+    expect(frame).toContain("Convert 8 songs too");
+  });
+
+  it("switches new downloads only, leaving the songs alone", async () => {
+    const saved: string[] = [];
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs(saved)));
+    await openMenuRow(stdin, lastFrame, "Format");
+    stdin.write(DOWN);
+    await tick();
+    stdin.write(DOWN); // opus
+    await tick();
+    stdin.write("\r");
+    await tick();
+    stdin.write(DOWN); // off Cancel, onto New downloads only
+    await tick();
+    stdin.write("\r");
+    // Select reports the pick from an effect, a render after the keypress, and
+    // the menu repaints a render after that. Wait for the note itself: a fixed
+    // count of ticks lost that race on Node 24.
+    const note = "Saved. New downloads will be opus.";
+    for (let i = 0; i < 50 && !(lastFrame() ?? "").includes(note); i++) {
+      await tick();
+    }
+    expect(saved).toEqual(["opus"]);
+    expect(lastFrame() ?? "").toContain(note);
+  });
+
+  it("offers only the conversion when the format is already set", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs()));
+    await openMenuRow(stdin, lastFrame, "Format");
+    stdin.write("\r"); // m4a, the setting, with every song still mp3
+    await tick();
+    const frame = lastFrame() ?? "";
+    expect(frame).toContain("Convert to m4a?");
+    expect(frame).toContain("Convert 8 songs");
+    expect(frame).not.toContain("New downloads only");
+  });
+
+  it("says a handle was saved", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, withSongs()));
+    await openMenuRow(stdin, lastFrame, "YouTube handle");
+    stdin.write("someone");
+    await tick();
+    stdin.write("\r");
+    await tick();
+    expect(lastFrame() ?? "").toContain("Saved.");
+  });
+});
+
+describe("settings move music folder", () => {
+  const CTRL_U = "\u0015";
+
+  const openFolderPage = (
+    stdin: { write: (s: string) => void },
+    lastFrame: () => string | undefined,
+  ) => openMenuRow(stdin, lastFrame, "Move music folder");
+
+  it("shows the entry on the menu", () => {
+    const { lastFrame } = render(wrap(<Settings />, makeStore()));
+    expect(lastFrame() ?? "").toContain("Move music folder");
+  });
+
+  it("opens prefilled with the current folder", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, makeStore()));
+    await openFolderPage(stdin, lastFrame);
+    const frame = lastFrame() ?? "";
+    expect(frame).toContain("Move music folder");
+    // defaultConfig.libraryDir collapses to a home-relative path.
+    expect(frame).toContain("~");
+    expect(frame).toContain("Music CLI");
+  });
+
+  it("rejects a folder nested inside the current one (quoted paste ok)", async () => {
+    const { stdin, lastFrame } = render(wrap(<Settings />, makeStore()));
+    await openFolderPage(stdin, lastFrame);
+    stdin.write(CTRL_U); // clear the prefill
+    await tick();
+    // Quoted like Windows Explorer's "Copy as path"; the quotes must strip.
+    stdin.write('"~/Music/Music CLI/inner"');
+    await tick();
+    stdin.write("\r");
+    await tick();
+    expect(lastFrame() ?? "").toContain("can't be inside");
+  });
+
+  it("blocks the move while downloads are running", async () => {
+    const busyQueue = asQueue(
+      new FakeQueue([
+        {
+          id: "q1",
+          source: "youtube",
+          sourceLabel: "YouTube",
+          track: { id: "t-q1", title: "Sample Song", downloadUrl: "x" },
+          status: "downloading",
+          percent: 10,
+        },
+      ]),
+    );
+    const target = path.join(
+      os.tmpdir(),
+      `music-cli-ui-move-${process.pid}-${Date.now()}`,
+    );
+    const { stdin, lastFrame } = render(
+      wrap(<Settings />, makeStore({ queue: busyQueue })),
+    );
+    try {
+      await openFolderPage(stdin, lastFrame);
+      stdin.write(CTRL_U);
+      await tick();
+      stdin.write(target);
+      await tick();
+      stdin.write("\r");
+      // The confirm page arrives after the async writability mkdir.
+      for (
+        let i = 0;
+        i < 40 && !(lastFrame() ?? "").includes("Move your music?");
+        i++
+      ) {
+        await tick();
+      }
+      const frame = lastFrame() ?? "";
+      expect(frame).toContain("Move your music?");
+      expect(frame).toContain("Downloads are running");
+      expect(frame).not.toContain("Move everything");
+    } finally {
+      await fs.rm(target, { recursive: true, force: true });
+    }
+  });
+
+  it("moves the files and retargets the library end to end", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "music-cli-ui-e2e-"));
+    const oldRoot = path.join(base, "old");
+    const newRoot = path.join(base, "new");
+    const oldFile = path.join(oldRoot, "SetA", "Song One.mp3");
+    await fs.mkdir(path.dirname(oldFile), { recursive: true });
+    await fs.writeFile(oldFile, "dummy-audio");
+    const track: Track = {
+      id: "local:900000001",
+      source: "local",
+      sourceTrackId: "900000001",
+      title: "Song One",
+      filePath: oldFile,
+      addedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const upserts: Track[][] = [];
+    const fakeLib = {
+      all: () => [track],
+      upsertMany: async (ts: Track[]) => {
+        upserts.push(ts);
+      },
+      flushSync: () => {},
+    } as unknown as Library;
+    let savedDir: string | null = null;
+    const store = makeStore({
+      config: { ...defaultConfig, libraryDir: oldRoot },
+      library: fakeLib,
+      queue: asQueue(new FakeQueue()),
+      setConfig: (c) => {
+        savedDir = c.libraryDir;
+      },
+    });
+    const { stdin, lastFrame } = render(wrap(<Settings />, store));
+    try {
+      await openFolderPage(stdin, lastFrame);
+      stdin.write(CTRL_U);
+      await tick();
+      stdin.write(newRoot);
+      await tick();
+      stdin.write("\r");
+      for (
+        let i = 0;
+        i < 40 && !(lastFrame() ?? "").includes("Move everything");
+        i++
+      ) {
+        await tick();
+      }
+      // The Select registers its input listener in a passive effect one task
+      // after its first frame; give it that task before driving it.
+      await tick();
+      stdin.write(DOWN); // ‹ Cancel → Move everything
+      await tick();
+      stdin.write("\r");
+      // The move runs async; wait for the menu (Wipe all only lives there).
+      for (
+        let i = 0;
+        i < 40 && !(lastFrame() ?? "").includes("Wipe all");
+        i++
+      ) {
+        await tick();
+      }
+      expect(lastFrame() ?? "").toContain("Wipe all");
+      // The file physically moved and the old root emptied away.
+      await expect(
+        fs.readFile(path.join(newRoot, "SetA", "Song One.mp3"), "utf8"),
+      ).resolves.toBe("dummy-audio");
+      await expect(fs.access(oldFile)).rejects.toThrow();
+      // Config repointed and the index retargeted to the new path.
+      expect(savedDir).toBe(path.resolve(newRoot));
+      expect(upserts).toHaveLength(1);
+      expect(upserts[0]![0]!.filePath).toBe(
+        path.join(path.resolve(newRoot), "SetA", "Song One.mp3"),
+      );
+      // A clean move leaves no partial-failure note behind.
+      expect(lastFrame() ?? "").not.toContain("stayed in the old folder");
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+    // Three screens driven a tick at a time, behind every render before it in
+    // this file: about 1.5 s by itself and close to the default 5 s here.
+  }, 20_000);
 });
 
 describe("queue copy, banner, overlay, welcome paste", () => {
-  const errorItem = (id: string, title: string): QueueItem => ({
+  const errorItem = (
+    id: string,
+    title: string,
+    error = "yt-dlp failed (exit 1): ERROR: [soundcloud] Unable to download JSON metadata: HTTP Error 404: Not Found",
+  ): QueueItem => ({
     id,
     source: "soundcloud",
     sourceLabel: "SoundCloud",
     track: { id: `t-${id}`, title, downloadUrl: "x" },
     status: "error",
     percent: 0,
-    error:
-      "yt-dlp failed (exit 1): ERROR: [soundcloud] Unable to download JSON metadata: HTTP Error 404: Not Found",
+    error,
   });
+  const drm = "ERROR: [soundcloud] 900000008: This video is DRM protected";
+  // Unmounted at once: an app left mounted keeps a timer running, and enough
+  // of them starve the timing-sensitive paste test further down this file.
+  const frameOf = (store: ReturnType<typeof makeStore>): string => {
+    const { lastFrame, unmount } = render(wrap(<Download />, store));
+    const frame = lastFrame() ?? "";
+    unmount();
+    return frame;
+  };
 
   it("failed rows sink below the queue and the header says failed", () => {
     const items: QueueItem[] = [
-      errorItem("e1", "Dead Track"),
+      // A timeout, so a retry could still fix it and f Retry has a job.
+      errorItem(
+        "e1",
+        "Dead Track",
+        "yt-dlp failed (exit 1): ERROR: unable to download video data: The read operation timed out",
+      ),
       {
         id: "p1",
         source: "soundcloud",
@@ -454,8 +835,170 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     });
     const { lastFrame } = render(wrap(<Download />, store));
     const frame = lastFrame() ?? "";
-    expect(frame).toContain("SoundCloud downloads keep failing");
-    expect(frame).toContain("downloader may be out of date");
+    expect(frame).toContain("SoundCloud keeps failing");
+    expect(frame).toContain("restart Music CLI to update the downloader");
+  });
+
+  it("the summary states the outcome and drops empty counts", () => {
+    // The batch that prompted this: nothing saved, a few failures, the rest
+    // canceled. The old line printed "0 already saved", printed an input total
+    // nothing on screen explained, and never said how many actually landed.
+    const canceledItem = (id: string): QueueItem => ({
+      id,
+      source: "soundcloud",
+      sourceLabel: "SoundCloud",
+      track: { id: `t-${id}`, title: `Track ${id}`, downloadUrl: "x" },
+      status: "canceled",
+      percent: 0,
+    });
+    const items: QueueItem[] = [
+      ...Array.from({ length: 7 }, (_, i) => errorItem(`e${i}`, `Track ${i}`)),
+      ...Array.from({ length: 100 }, (_, i) => canceledItem(`c${i}`)),
+    ];
+    const store = makeStore({ queue: asQueue(new FakeQueue(items)) });
+    const { lastFrame } = render(wrap(<Download />, store));
+    const frame = lastFrame() ?? "";
+    // Dead tracks are out of reach, so they sit outside "of N" and are not
+    // called failed.
+    expect(frame).toContain("0 of 100 saved");
+    expect(frame).toContain("7 unavailable");
+    expect(frame).toContain("100 canceled");
+    // No zero-valued chunk, and no "some failed" on a batch where all of them did.
+    expect(frame).not.toContain("already saved");
+    expect(frame).not.toContain("some failed");
+    // A canceled batch says it stopped rather than "Done".
+    expect(frame).toContain("Stopped");
+    // Every failure here is a dead track, so plain retry has no job; only the
+    // deliberate one is offered.
+    expect(frame).not.toContain("f Retry");
+    expect(frame).toContain("F Retry all");
+  });
+
+  it("shows the halt only while it still has rows parked", () => {
+    const row = (id: string, status: QueueItem["status"]): QueueItem => ({
+      id,
+      source: "soundcloud",
+      sourceLabel: "SoundCloud",
+      track: { id: `t-${id}`, title: "Track One", downloadUrl: "x" },
+      status,
+      percent: 0,
+    });
+    const parked = render(
+      wrap(
+        <Download />,
+        makeStore({ queue: asQueue(new FakeQueue([row("p1", "paused")], true)) }),
+      ),
+    );
+    expect(parked.lastFrame() ?? "").toContain("] resumes");
+
+    // With nothing parked (a cancel, or a streak that tripped on the last
+    // track) nothing is on hold, so the banner must go with its hint.
+    const canceled = render(
+      wrap(
+        <Download />,
+        makeStore({ queue: asQueue(new FakeQueue([row("c1", "canceled")], true)) }),
+      ),
+    );
+    const frame = canceled.lastFrame() ?? "";
+    expect(frame).not.toContain("Rate-limited");
+    expect(frame).not.toContain("] resumes");
+  });
+
+  it("states a run of one reason once and keeps plain retry off dead tracks", () => {
+    const items: QueueItem[] = [
+      errorItem("d1", "Track A", drm),
+      errorItem("d2", "Track B", drm),
+      errorItem("d3", "Track C", drm),
+    ];
+    const frame = frameOf(makeStore({ queue: asQueue(new FakeQueue(items)) }));
+    expect(frame.split("DRM protected").length - 1).toBe(1);
+    expect(frame).toContain("Track C");
+    expect(frame).not.toContain("f Retry");
+  });
+
+  it("counts a track left alone from memory without listing it again", () => {
+    const items: QueueItem[] = [
+      { ...errorItem("d1", "Old News", drm), remembered: true },
+      errorItem("d2", "Fresh Miss", drm),
+    ];
+    const frame = frameOf(makeStore({ queue: asQueue(new FakeQueue(items)) }));
+    expect(frame).toContain("All done");
+    expect(frame).toContain("2 unavailable");
+    expect(frame).toContain("Fresh Miss");
+    expect(frame).not.toContain("Old News");
+    expect(frame).toContain("F Retry all");
+  });
+
+  it("keeps a row's detail beside its title on a wide pane", () => {
+    // Rendered 100 columns wide: uncapped, the reason would sit at column 100.
+    const items: QueueItem[] = [
+      errorItem("w1", "Long Title ".repeat(12).trim(), drm),
+    ];
+    const frame = frameOf(makeStore({ queue: asQueue(new FakeQueue(items)) }));
+    const row = frame.split("\n").find((l) => l.includes("Long Title"));
+    expect(row).toBeDefined();
+    expect(row!.length).toBeLessThanOrEqual(72);
+    expect(row!.endsWith("DRM protected")).toBe(true);
+  });
+
+  it("says a row is retrying instead of showing a stale percent", () => {
+    const items: QueueItem[] = [
+      {
+        id: "r1",
+        source: "youtube",
+        sourceLabel: "YouTube",
+        track: { id: "t-r1", title: "Track One", downloadUrl: "x" },
+        status: "downloading",
+        percent: 37,
+        retrying: true,
+      },
+    ];
+    const frame = frameOf(makeStore({ queue: asQueue(new FakeQueue(items)) }));
+    expect(frame).toContain("retrying…");
+    expect(frame).not.toContain("37%");
+  });
+
+  it("hands the screen back to the picker once a batch settles", () => {
+    // A finished batch used to hold the whole pane until ↵ Done dismissed it.
+    // Now it is a receipt above the picker, with nothing to dismiss.
+    const settled = frameOf(
+      makeStore({ queue: asQueue(new FakeQueue([errorItem("d1", "Track A", drm)])) }),
+    );
+    expect(settled).toContain("1 unavailable");
+    expect(settled).toContain("Track A");
+    expect(settled).toContain("Your public playlists");
+    expect(settled).not.toContain("↵ Done");
+
+    // A live batch still owns the pane.
+    const pending: QueueItem = {
+      id: "p1",
+      source: "soundcloud",
+      sourceLabel: "SoundCloud",
+      track: { id: "t-p1", title: "Track B", downloadUrl: "x" },
+      status: "pending",
+      percent: 0,
+    };
+    const live = frameOf(makeStore({ queue: asQueue(new FakeQueue([pending])) }));
+    expect(live).toContain("Downloading");
+    expect(live).not.toContain("Your public playlists");
+  });
+
+  it("fits the receipt around the picker and counts what it can't list", () => {
+    const items: QueueItem[] = Array.from({ length: 20 }, (_, i) =>
+      errorItem(`e${i}`, `Track ${i}`, drm),
+    );
+    // listRows 14 is a body 16 rows tall: seven failures, then the count.
+    const roomy = frameOf(
+      makeStore({ listRows: 14, queue: asQueue(new FakeQueue(items)) }),
+    ).split("\n");
+    expect(roomy.length).toBeLessThanOrEqual(16);
+    expect(roomy.some((l) => l.includes("+13 more"))).toBe(true);
+    // Squashed (a body 7 rows tall): the rows go and the picker still fits.
+    const squashed = frameOf(
+      makeStore({ listRows: 5, queue: asQueue(new FakeQueue(items)) }),
+    ).split("\n");
+    expect(squashed.length).toBeLessThanOrEqual(7);
+    expect(squashed.some((l) => l.includes("Spotify"))).toBe(true);
   });
 
   it("help overlay keeps every key and label on a single line", () => {
@@ -544,7 +1087,48 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     expect(frame).toContain("Song Title");
     // Expanded drill-down keeps the idle search hint, same as Library.
     expect(frame).toContain("Press / to search…");
-    expect(frame).toContain("Shuffle");
+    expect(frame).toContain("Shuffle all (2)");
+  });
+
+  it("playlists drill-down shuffle names the matches while searching", async () => {
+    const store = makeStore({
+      region: "content",
+      library: makeFakeLibrary(),
+    });
+    const { stdin, lastFrame } = render(wrap(<Playlists />, store));
+    await tick();
+    stdin.write("\r");
+    await tick();
+    stdin.write("/");
+    await tick();
+    stdin.write("song");
+    await tick();
+    expect(lastFrame() ?? "").toContain("Shuffle matches (2)");
+  });
+
+  it("library keeps shuffle during a search and plays only the matches", async () => {
+    let played: string[] = [];
+    const store = makeStore({
+      region: "content",
+      library: makeFakeLibrary(),
+      playTrack: (_t, list) => {
+        played = (list ?? []).map((t) => t.title);
+      },
+    });
+    const { stdin, lastFrame } = render(wrap(<LibrarySection />, store));
+    await tick();
+    stdin.write("/");
+    await tick();
+    stdin.write("another artist");
+    await tick();
+    stdin.write("\r"); // submit the search: the list takes the keys again
+    await tick();
+    expect(lastFrame() ?? "").toContain("Shuffle matches (3)");
+    stdin.write("\r");
+    await tick();
+    expect(played.sort()).toEqual(
+      ["A Longer Song Title", "Closing Song", "Late Night Song"],
+    );
   });
 
   it("playlists drill-down shows runtime and numbered tracks", async () => {
@@ -674,6 +1258,30 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     expect(lastFrame() ?? "").toContain("Ready to download");
   });
 
+  it("meets a failed listing with a calm line and Try again on top", async () => {
+    const spy = vi
+      .spyOn(ytdlp, "enumerate")
+      .mockRejectedValue(new Error("HTTP Error 404: Not Found (caused by X)"));
+    const store = makeStore({
+      region: "content",
+      section: "download",
+      pendingAdd: "https://soundcloud.com/lumen/velvet-signal",
+      setPendingAdd: () => {},
+    });
+    const { lastFrame, unmount } = render(wrap(<Download />, store));
+    for (let i = 0; i < 8 && !(lastFrame() ?? "").includes("Try again"); i++) {
+      await tick();
+    }
+    const frame = lastFrame() ?? "";
+    unmount();
+    spy.mockRestore();
+    expect(frame).toContain("Couldn't find that on SoundCloud");
+    expect(frame).not.toContain("HTTP Error");
+    expect(frame.indexOf("Try again")).toBeLessThan(
+      frame.indexOf("Try a different handle"),
+    );
+  });
+
   it("welcome pastes straight into the download flow", async () => {
     const got: (string | null)[] = [];
     const sections: string[] = [];
@@ -709,7 +1317,16 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     // The list is unfocused while the field is open: enter submits the rename
     // (unchanged title = noop) instead of also playing the cursor row.
     stdin.write("\r");
-    await tick();
+    // The submit path is async even for an unchanged title (renameTrack is
+    // awaited before the field closes), so one task is not always enough for
+    // the hint to come back on a slow machine; wait for it.
+    for (
+      let i = 0;
+      i < 40 && !(lastFrame() ?? "").includes("Press / to search…");
+      i++
+    ) {
+      await tick();
+    }
     expect(played).toEqual([]);
     expect(lastFrame() ?? "").toContain("Press / to search…");
   });

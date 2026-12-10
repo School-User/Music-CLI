@@ -20,6 +20,19 @@ export interface SongGroup {
   items: SongItem[];
 }
 
+/**
+ * The leading shuffle row, worded the same in every list: what it shuffles and
+ * how many. Absent when there is nothing to reorder.
+ */
+export function shuffleRow(
+  scope: string,
+  count: number,
+): { value: string; label: string } | undefined {
+  return count > 1
+    ? { value: "__shuffle__", label: `${ICON.shuffle} Shuffle ${scope} (${count})` }
+    : undefined;
+}
+
 interface SongListProps {
   groups: SongGroup[];
   /** Optional leading action row (e.g. "Shuffle all"), always selectable. */
@@ -33,11 +46,6 @@ interface SongListProps {
   onSelect: (value: string) => void;
   /** When set, `d` on an item row (never the action row) asks to delete it. */
   onDelete?: (value: string) => void;
-  /** When true, `d` always targets the playing track (playingId) rather than
-   *  the cursor row, matching how scrub keys act on the playing song. Use in
-   *  Library and History where the playing song should be deletable without
-   *  moving the cursor to it. */
-  deleteTargetsPlaying?: boolean;
   /** Show 1-based track numbers before each item (the drill-in playlist look). */
   numbered?: boolean;
   /** When set, `t` on an item row (never the action row) asks to rename it. */
@@ -49,36 +57,16 @@ type Row =
   | { kind: "action"; value: string; label: string; idx: number }
   | { kind: "item"; item: SongItem; idx: number; no: number };
 
-/** Section header row directly above `rowIndex`, if any. */
-function headerAbove(rows: Row[], rowIndex: number): number {
-  for (let i = rowIndex; i >= 0; i--) {
-    if (rows[i]?.kind === "header") return i;
-  }
-  return -1;
-}
-
 /**
- * Scroll offset that keeps the cursor on screen, centred when possible, and
- * pins the active section header into the window when both still fit (short
- * terminals otherwise centre past the header and it vanishes).
+ * Scroll offset that keeps the cursor on screen, centred when possible. Every
+ * list windows the same way regardless of section headers: the window shifts
+ * one row per cursor step, so a grouped list scrolls exactly like a flat one
+ * (a header simply scrolls off the top when the cursor moves past it).
  */
 function scrollStart(rows: Row[], cursorRow: number, height: number): number {
   if (cursorRow < 0 || rows.length === 0) return 0;
   const maxStart = Math.max(0, rows.length - height);
-  const preferred = Math.min(
-    Math.max(0, cursorRow - Math.floor(height / 2)),
-    maxStart,
-  );
-
-  const headerRow = headerAbove(rows, cursorRow);
-  if (headerRow < 0) return preferred;
-
-  const minStart = Math.max(0, cursorRow - height + 1);
-  const maxStartForHeader = Math.min(headerRow, maxStart);
-  if (minStart <= maxStartForHeader) {
-    return Math.max(minStart, Math.min(preferred, maxStartForHeader));
-  }
-  return Math.max(minStart, Math.min(preferred, maxStart));
+  return Math.min(Math.max(0, cursorRow - Math.floor(height / 2)), maxStart);
 }
 
 /**
@@ -101,7 +89,6 @@ export function SongList({
   reserveRows = 0,
   onSelect,
   onDelete,
-  deleteTargetsPlaying,
   numbered,
   onRename,
 }: SongListProps) {
@@ -164,14 +151,10 @@ export function SongList({
         const v = values[clamped];
         if (v) onSelect(v);
       } else if (input === "d" && onDelete) {
-        // deleteTargetsPlaying: 'd' acts on the playing song (like scrub keys)
-        // rather than the cursor row. Falls back to cursor when nothing plays.
-        if (deleteTargetsPlaying && playingId) {
-          onDelete(playingId);
-        } else {
-          const row = rows[rowOfIdx[clamped] ?? -1];
-          if (row?.kind === "item") onDelete(row.item.value);
-        }
+        // Always the cursor row, never the playing song: the highlight aims
+        // the delete, so what looks selected is what goes.
+        const row = rows[rowOfIdx[clamped] ?? -1];
+        if (row?.kind === "item") onDelete(row.item.value);
       } else if (input === "t" && onRename) {
         const row = rows[rowOfIdx[clamped] ?? -1];
         if (row?.kind === "item") onRename(row.item.value);

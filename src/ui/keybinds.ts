@@ -71,6 +71,7 @@ export const RESERVED_KEYS: ReadonlySet<string> = new Set([
   "t", // rename
   "c", // cancel downloads
   "f", // retry failed downloads
+  "F", // retry all downloads
   "[", // source tab / pause all
   "]", // source tab / resume all
   "1",

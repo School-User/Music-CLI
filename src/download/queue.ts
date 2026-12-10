@@ -6,7 +6,7 @@ import { downloadLogFile } from "../config/paths";
 import type { Library } from "../library/library";
 import { libId, type SourceId, type Track } from "../library/types";
 import type { SourceTrack } from "../sources/types";
-import { playlistFromPath, trackSignature } from "../library/drift";
+import { nameKey, playlistFromPath, samePath } from "../library/drift";
 import { findDownloadedFile } from "../util/recover-path";
 import {
   downloadTrack,
@@ -17,12 +17,13 @@ import {
 import { renameTrack } from "../library/rename";
 import type { DownloadProgress } from "../ytdlp/progress";
 import { resolveSpotifyDownloadUrl } from "../sources/spotify/resolve";
-import { sanitizeName } from "../ytdlp/args";
+import { distinctName, sanitizeName } from "../ytdlp/args";
 import {
   restorableItems,
   saveQueue,
   saveQueueSync,
-  type PersistedItem,
+  type DeadTrack,
+  type SavedQueue,
 } from "./persist";
 
 export type QueueStatus =
@@ -50,6 +51,16 @@ export interface QueueItem {
    * Shown as "saved, unverified" in the queue UI and exempt from auto-clear.
    */
   unverifiedMatch?: boolean;
+  /**
+   * Set while a failed attempt waits out its backoff, until the next attempt
+   * reports progress: a source-block wait runs up to half a minute, and the
+   * last attempt's stale percent read as a hang for all of it.
+   */
+  retrying?: boolean;
+  /** Queued ahead of the line (see enqueue's `front`). */
+  front?: boolean;
+  /** Failed for good before and left alone this time: no attempt was made. */
+  remembered?: boolean;
 }
 
 export interface EnqueueInput {
@@ -70,6 +81,8 @@ export interface QueueStats {
   done: number;
   skipped: number;
   failed: number;
+  /** Failed rows `f` would re-queue: every failure except dead tracks. */
+  retryable: number;
   canceled: number;
   downloading: number;
   pending: number;
@@ -78,12 +91,52 @@ export interface QueueStats {
   rateLimitReason: string;
   /** Source label whose downloads keep permanently failing, or null. */
   failingSource: string | null;
+  /** Playlists are still being listed, so more tracks may land any moment. */
+  gathering: boolean;
+  /** YouTube rows are waiting out the pacing gap, not stuck. */
+  pacing: boolean;
+  /** Share of the batch settled (saved or failed); canceled never fills it. */
   overallPercent: number;
   /** Rough, self-correcting estimate of seconds left for the whole batch. */
   etaSeconds?: number;
 }
 
 let counter = 0;
+
+/** Which sources hold a song under each name (see nameKey). */
+type NameHolders = Map<string, Set<SourceId>>;
+
+function noteName(
+  holders: NameHolders,
+  name: string | undefined,
+  source: SourceId,
+): void {
+  if (!name) return;
+  const sources = holders.get(name);
+  if (sources) sources.add(source);
+  else holders.set(name, new Set([source]));
+}
+
+/**
+ * Whether a holder of this name is the same song as a track from `source`.
+ * Another source's copy is, and so is Spotify's own: its catalog ships one
+ * recording under several ids. Anywhere else two ids are two uploads however
+ * alike they are named, and the id alone decides.
+ */
+function holdsSong(
+  holders: NameHolders,
+  name: string | undefined,
+  source: SourceId,
+): boolean {
+  const sources = name ? holders.get(name) : undefined;
+  if (!sources) return false;
+  if (source === "spotify") return true;
+  for (const s of sources) if (s !== source) return true;
+  return false;
+}
+
+/** What a row says when its download finished and left no file to index. */
+const MISSING_ON_DISK = "finished but the file is missing on disk";
 
 /** Fixed number of simultaneous downloads (not user-configurable). */
 const DEFAULT_CONCURRENCY = 3;
@@ -107,19 +160,83 @@ function healthyTitle(
 }
 
 /**
- * Pause the whole queue after this many hard failures in a row. A cluster of
- * back-to-back failures almost always means the platform is throttling/blocking
- * us (not that the tracks are individually broken), so we stop and let the user
- * resume later instead of silently burning through the batch as "failed". Read
- * at runtime so tests can lower it.
+ * Pause the whole queue after this many hard failures in a row, dead tracks
+ * excluded (see isPermanentTrackError). A cluster of back-to-back failures
+ * almost always means the platform is throttling/blocking us (not that the
+ * tracks are individually broken), so we stop and let the user resume later
+ * instead of silently burning through the batch as "failed". Read at runtime
+ * so tests can lower it.
  */
 function failureStreakLimit(): number {
   return Number(process.env.SOUNDCLI_FAILURE_STREAK ?? 6);
 }
 
 /**
- * Permanent failures in a row from one source before we hint that the
- * downloader itself may be stale. Genuinely dead tracks arrive scattered
+ * Smallest sample the ETA will extrapolate from, counted in tracks. Below this
+ * a barely-started download turns a two-second elapsed into an hours-long
+ * guess, so we keep saying "estimating…" for another moment instead.
+ */
+const ETA_MIN_SAMPLE = 0.15;
+
+/**
+ * Jittered waits after a source block, in ms, by attempt.
+ *
+ * A 403 from the media host is the only shape YouTube's rate limit ever takes
+ * here: never a 429, and it clears on its own within minutes. The old backoff
+ * was 500ms then 1000ms, which spent every attempt inside that cooldown and
+ * failed tracks that would have worked shortly after.
+ */
+const BLOCKED_WAITS: readonly (readonly [number, number])[] = [
+  [3_000, 8_000],
+  [15_000, 30_000],
+];
+
+/**
+ * How long to wait before trying a source-blocked track again. Randomized
+ * inside the window because the workers are blocked together: an identical
+ * backoff would send them all back at the same instant and rebuild the burst
+ * that got them blocked.
+ */
+export function blockedBackoffMs(
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  const [lo, hi] = BLOCKED_WAITS[Math.min(attempt, BLOCKED_WAITS.length - 1)]!;
+  return Math.round(lo + random() * (hi - lo));
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * YouTube's budget. yt-dlp documents about 300 videos an hour for a guest
+ * session and asks for 5 to 10 seconds between downloads; three workers on
+ * short sleeps run several times past that on any batch big enough to matter,
+ * and the platform answers with a block that stalls everything.
+ *
+ * So a burst, then a steady gap: the first downloads in any hour start
+ * unpaced, which keeps one song or one album as quick as ever, and past that
+ * each start waits out the gap. 30 plus one every 15 seconds is 270 in the
+ * first hour. Read at runtime so tests can shrink both.
+ */
+function youtubeBurst(): number {
+  return Number(process.env.SOUNDCLI_YT_BURST ?? 30) || 30;
+}
+
+// Neither may be NaN: a NaN wait is not "start now" and not "come back
+// later", so YouTube rows would sit forever.
+function youtubeGapMs(): number {
+  const ms = Number(process.env.SOUNDCLI_YT_GAP_MS ?? 15_000);
+  return Number.isNaN(ms) ? 15_000 : ms;
+}
+
+/** Spotify resolves and downloads through YouTube, so it spends that budget. */
+function isYoutubeBacked(source: SourceId): boolean {
+  return source === "youtube" || source === "spotify";
+}
+
+/**
+ * Bare misses (unavailable, 404) in a row from one source before we hint that
+ * the downloader itself may be stale. Genuinely dead tracks arrive scattered
  * through a playlist; a broken extractor 404s everything at once.
  */
 const PERMANENT_STREAK_NOTICE = 5;
@@ -132,20 +249,79 @@ const PERMANENT_STREAK_NOTICE = 5;
  */
 const RETAINED_ROWS_CAP = 200;
 
-/** rateLimitReason while the queue is parked waiting for the audio engine. */
+/**
+ * Why the queue parked. Each one gets its own banner: they are genuinely
+ * different situations, and a single umbrella label sends people hunting for
+ * causes they do not have. "Rate limited" in particular is only ever set when
+ * the platform actually said so.
+ */
 export const WAITING_FOR_TOOLS = "waiting for tools";
+export const RATE_LIMITED = "rate limited";
+export const BOT_GATE = "bot gate";
+export const TOO_MANY_FAILURES = "too many failures";
+export const SOURCE_BLOCKING = "source blocking";
+
+/**
+ * A 403 on the media URL: the source handed over the metadata and then refused
+ * the bytes.
+ *
+ * Lives here rather than beside the yt-dlp helpers so the queue can classify
+ * without reaching across a module the tests mock.
+ */
+export function isSourceBlockedError(text: string): boolean {
+  return /HTTP Error 403|\bforbidden\b/i.test(text);
+}
 
 /**
  * Whether a failure is the track's fault rather than the platform's mood:
- * removed, private, region-locked, copy-protected, or plain missing. These
- * can never succeed on a retry, so they neither burn retry attempts nor count
- * toward the repeated-errors circuit breaker (a playlist of dead tracks isn't
- * throttling).
+ * removed, private, region-locked, copy-protected, age-gated, or plain
+ * missing. These can never succeed on a retry, so they burn no retry attempts,
+ * never count toward (or reset) the repeated-errors circuit breaker, and `f`
+ * leaves them alone: a playlist of dead tracks isn't throttling, and a cluster
+ * of them (one artist's protected catalog) says nothing about the rest.
+ *
+ * Age restriction lives here rather than with the platform-level stops: it is
+ * one video needing a signed-in viewer, so it fails its own row and the rest
+ * of the queue carries on. "Service Unavailable" and "temporarily unavailable"
+ * describe the host, not the track, so they stay transient.
  */
 export function isPermanentTrackError(text: string): boolean {
-  return /unavailable|private|removed|does not exist|404|not available in your country|geo.?restrict|drm/i.test(
+  // Ours, not the platform's, and it ends with a file name that can hold any
+  // word: a song called "Private Dancer" is not a private song.
+  if (text.startsWith(MISSING_ON_DISK)) return false;
+  return /(?<!service |temporarily )unavailable|private|removed|does not exist|404|your country|geo.?restrict|drm|confirm your age|age.?restrict|inappropriate for some users/i.test(
     text,
   );
+}
+
+/** A failed row no retry can fix this session. */
+function isDead(i: QueueItem): boolean {
+  return i.status === "error" && isPermanentTrackError(i.error ?? "");
+}
+
+/**
+ * A reason the platform itself named, as opposed to a bare "unavailable" or
+ * 404, which is also all a stale downloader has to say.
+ */
+const NAMED_REASON = /drm|private|removed|\bage\b|country|geo.?restrict/i;
+
+/**
+ * How long a track that failed for good is left alone: a day, doubling each
+ * time it fails again. A named reason can wait a month; a bare miss gets
+ * another look within three days, in case the downloader was the broken part.
+ */
+export function deadWaitMs(dead: DeadTrack): number {
+  const capDays = NAMED_REASON.test(dead.error) ? 30 : 3;
+  return Math.min(capDays, 2 ** (dead.fails - 1)) * 24 * HOUR_MS;
+}
+
+/**
+ * Which halt a streak earned. Dead tracks never count toward one (see
+ * isPermanentTrackError), so it is either a source refusing the bytes or
+ * anything else failing over and over, and the banner says which.
+ */
+function streakReason(error: string): string {
+  return isSourceBlockedError(error) ? SOURCE_BLOCKING : TOO_MANY_FAILURES;
 }
 
 /**
@@ -157,6 +333,12 @@ export class DownloadQueue extends EventEmitter {
   private items: QueueItem[] = [];
   private active = 0;
   private stopped = false;
+  /**
+   * Set for good by suspend(): the queue has been written for the last time
+   * and whatever was in flight is being killed. Nothing saves or starts after
+   * that, where `stopped` alone is lifted again by the next enqueue.
+   */
+  private suspended = false;
   private clearedDone = 0;
   private clearedSkipped = 0;
   private clearedFailed = 0;
@@ -168,21 +350,35 @@ export class DownloadQueue extends EventEmitter {
   /** Item ids being paused (vs canceled) so run() knows the intent on abort. */
   private readonly pausing = new Set<string>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The write on its way to disk, which the next one waits behind. */
+  private saving: Promise<void> = Promise.resolve();
   /** Set when the platform rate-limited us and we paused the queue. */
   private rateLimited = false;
   private rateLimitReason = "";
   /** Wall-clock start of the current run window (null while idle), for the ETA. */
   private runStartedAt: number | null = null;
-  /** `done` count when the current run window began, so the ETA rate is per-run. */
-  private runDoneBaseline = 0;
+  /** `finished` count when the run window began, so the ETA rate is per-run. */
+  private runFinishedBaseline = 0;
   /** Hard failures in a row; trips the auto-pause circuit breaker. */
   private consecutiveErrors = 0;
+  /**
+   * One download at a time until something succeeds. Set by a source block:
+   * three workers crowding a host that is already refusing is what turns a
+   * short cooldown into a batch of failures.
+   */
+  private blockedUntilSuccess = false;
+  /** Start times of YouTube-backed downloads in the trailing hour, oldest first. */
+  private youtubeStarts: number[] = [];
+  /** Wakes pump() when the pacing gap closes with only YouTube work waiting. */
+  private paceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Tracks that failed for good, by library id, so a re-add leaves them alone. */
+  private dead: Record<string, DeadTrack> = {};
   /** Consecutive permanent (dead-track) failures, per source label. */
   private permanentStreaks = new Map<string, number>();
   /**
    * Source label whose downloads keep permanently failing (a one-line UI
-   * notice). Informational only: the queue never pauses for it, and retrying
-   * with `f` keeps it up, since retrying on a stale tool fails identically.
+   * notice). Informational only: the queue never pauses for it, and `f`
+   * leaves those rows alone, since retrying on a stale tool fails identically.
    */
   private failingSource: string | null = null;
   /** One rotation check per process, so the failure log stays bounded. */
@@ -192,17 +388,18 @@ export class DownloadQueue extends EventEmitter {
    * streaming their tracks in via enqueue). Cancelling/clearing the queue trips
    * it so a still-running enumeration of a *canceled* batch can't keep feeding
    * (and reviving) the queue. A fresh Add starts a new, un-aborted session.
+   * Several can run at once: a hand-off can overlap an Add.
    */
-  private gatherController: AbortController | null = null;
+  private readonly gathers = new Map<AbortSignal, AbortController>();
   /**
-   * trackSignature of every library entry, for the cross-source "same song"
-   * dedupe. A full library walk per enqueue call is quadratic on a
-   * multi-playlist "download all" (one enqueue per gathered playlist), so the
-   * set is rebuilt only when the library version has moved since the last
-   * build. Per-call additions layer into a separate set, never into this one.
+   * The name of every library entry that has one, for the "same song from
+   * another source" skip. A full library walk per enqueue call is quadratic
+   * on a multi-playlist "download all" (one enqueue per gathered playlist), so
+   * the map is rebuilt only when the library version has moved since the last
+   * build. Per-call additions layer into a separate map, never into this one.
    */
-  private librarySignatures: Set<string> | null = null;
-  private librarySignaturesVersion = -1;
+  private libraryNames: NameHolders | null = null;
+  private libraryNamesVersion = -1;
 
   constructor(
     private config: Config,
@@ -210,21 +407,63 @@ export class DownloadQueue extends EventEmitter {
     private concurrency = DEFAULT_CONCURRENCY,
     /** Awaited before each download spawns (the ffmpeg gate); injectable. */
     private ensureTools: () => Promise<void> = async () => {},
+    /** Where the queue is saved: the user's own file, unless a test says. */
+    private saveFile?: string,
   ) {
     super();
   }
 
   /** Persist the unfinished queue to disk, debounced (resume across restart). */
   private scheduleSave(): void {
-    if (this.saveTimer) return;
+    if (this.suspended || this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      void saveQueue(this.items).catch(() => {});
+      void this.write().catch(() => {});
     }, 300);
+  }
+
+  /**
+   * One write of the unfinished queue, after any already on its way: two at
+   * once would share a temp file. suspend() makes the queue's last write, so
+   * one whose turn comes after it is dropped, and one it catches part-way is
+   * not moved into place.
+   */
+  private write(): Promise<void> {
+    const wanted = (): boolean => !this.suspended;
+    const mine = this.saving.then(() =>
+      wanted()
+        ? saveQueue(this.items, this.saved(), wanted, this.saveFile)
+        : undefined,
+    );
+    // One failed write must not end every later one.
+    this.saving = mine.catch(() => {});
+    return mine;
+  }
+
+  /**
+   * Write the unfinished queue now and wait for it, for a caller that must
+   * know its rows are on disk. False once the queue is suspended: it has been
+   * written for the last time, and nothing queued since is in that write.
+   */
+  async saveNow(): Promise<boolean> {
+    if (this.suspended) return false;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    await this.write();
+    return !this.suspended;
+  }
+
+  /** What is saved beside the rows. */
+  private saved(): Omit<SavedQueue, "items"> {
+    return { youtubeStarts: this.youtubeStarts, dead: this.dead };
   }
 
   updateConfig(config: Config): void {
     this.config = config;
+  }
+
+  getConfig(): Config {
+    return this.config;
   }
 
   getItems(): QueueItem[] {
@@ -247,18 +486,24 @@ export class DownloadQueue extends EventEmitter {
     let done = this.clearedDone;
     let skipped = this.clearedSkipped;
     let failed = this.clearedFailed;
+    let retryable = 0;
     let canceled = this.clearedCanceled;
     let downloading = 0;
     let pending = 0;
+    let youtubePending = 0;
     let paused = 0;
     for (const i of this.items) {
       if (i.status === "done") done++;
       else if (i.status === "skipped") skipped++;
-      else if (i.status === "error") failed++;
-      else if (i.status === "canceled") canceled++;
+      else if (i.status === "error") {
+        failed++;
+        if (!isPermanentTrackError(i.error ?? "")) retryable++;
+      } else if (i.status === "canceled") canceled++;
       else if (i.status === "downloading") downloading++;
-      else if (i.status === "pending") pending++;
-      else if (i.status === "paused") paused++;
+      else if (i.status === "pending") {
+        pending++;
+        if (this.spendsYoutubeBudget(i)) youtubePending++;
+      } else if (i.status === "paused") paused++;
     }
     const total =
       this.items.length +
@@ -267,6 +512,10 @@ export class DownloadQueue extends EventEmitter {
       this.clearedFailed +
       this.clearedCanceled;
     const finished = done + skipped + failed + canceled;
+    const eta = this.estimateEta(finished, downloading, pending);
+    // The pacing gap is a known wait, not a guess: a long YouTube batch can't
+    // finish sooner than its gaps add up to, however quick the burst looked.
+    const paced = this.pacedSecondsLeft(youtubePending);
     return {
       total,
       inputTotal: this.batchInputTotal || total,
@@ -276,6 +525,7 @@ export class DownloadQueue extends EventEmitter {
       done,
       skipped,
       failed,
+      retryable,
       canceled,
       downloading,
       pending,
@@ -283,21 +533,38 @@ export class DownloadQueue extends EventEmitter {
       rateLimited: this.rateLimited,
       rateLimitReason: this.rateLimitReason,
       failingSource: this.failingSource,
-      overallPercent: total ? Math.round((finished / total) * 100) : 0,
-      etaSeconds: this.estimateEta(done, downloading, pending),
+      gathering: this.gathers.size > 0,
+      // The timer can outlive the rows it was set for (a pause, a cancel).
+      pacing: this.paceTimer !== null && pending > 0,
+      // Floored, so a stopped batch never rounds up to a full bar.
+      overallPercent: total
+        ? Math.floor(((done + skipped + failed) / total) * 100)
+        : 0,
+      etaSeconds: paced > 0 ? Math.max(eta ?? 0, paced) : eta,
     };
+  }
+
+  /** Seconds the pacing gap alone needs to clear the YouTube rows waiting. */
+  private pacedSecondsLeft(youtubePending: number): number {
+    this.youtubeWaitMs(); // drops starts that have aged out of the hour
+    const unpaced = Math.max(0, youtubeBurst() - this.youtubeStarts.length);
+    return (Math.max(0, youtubePending - unpaced) * youtubeGapMs()) / 1000;
   }
 
   /**
    * Whole-batch ETA. Pending tracks have unknown size, so we estimate from
-   * throughput: how long completed downloads took per track times the work left
-   * (counting in-flight items by their remaining fraction). This self-corrects
-   * as the run proceeds and already bakes in the parallelism. Before the first
-   * track finishes we fall back to the slowest in-flight yt-dlp eta when nothing
-   * is still pending; otherwise it stays undefined ("estimating…").
+   * throughput: how fast the queue drains times the work left (counting
+   * in-flight items by their remaining fraction). This self-corrects as the run
+   * proceeds and already bakes in the parallelism.
+   *
+   * Every finished track feeds the rate, failures included: a track that failed
+   * still spent wall-clock time, and sampling successes alone left a batch that
+   * fails everything sitting at "estimating…" forever. In-flight percent counts
+   * as a partial sample too, so a number appears seconds into the first
+   * download instead of only after it lands.
    */
   private estimateEta(
-    done: number,
+    finished: number,
     downloading: number,
     pending: number,
   ): number | undefined {
@@ -305,20 +572,19 @@ export class DownloadQueue extends EventEmitter {
     if (remaining === 0) return undefined;
 
     if (this.runStartedAt !== null) {
-      const completedThisRun = done - this.runDoneBaseline;
+      let inFlight = 0;
+      for (const i of this.items) {
+        if (i.status === "downloading") inFlight += i.percent / 100;
+      }
+      const completedThisRun = finished - this.runFinishedBaseline + inFlight;
       const elapsedSec = (Date.now() - this.runStartedAt) / 1000;
-      if (completedThisRun > 0 && elapsedSec > 0) {
+      if (completedThisRun >= ETA_MIN_SAMPLE && elapsedSec > 0) {
         const perTrack = elapsedSec / completedThisRun;
-        let remainingTracks = pending;
-        for (const i of this.items) {
-          if (i.status === "downloading")
-            remainingTracks += (100 - i.percent) / 100;
-        }
-        return perTrack * remainingTracks;
+        return perTrack * (pending + (downloading - inFlight));
       }
     }
 
-    // No completed-track sample yet: only the in-flight batch is estimable.
+    // No usable sample yet: only the in-flight batch is estimable.
     if (pending === 0 && downloading > 0) {
       const etas = this.items
         .filter((i) => i.status === "downloading" && i.eta !== undefined)
@@ -392,10 +658,11 @@ export class DownloadQueue extends EventEmitter {
     this.batchInputTotal = 0;
     this.batchAlreadySaved = 0;
     this.batchNewTracks = 0;
+    // A dismissed batch's failures say nothing about the next one.
+    this.consecutiveErrors = 0;
     if (this.runStartedAt !== null) {
       this.runStartedAt = Date.now();
-      const st = this.stats();
-      this.runDoneBaseline = st.done;
+      this.runFinishedBaseline = this.stats().finished;
     }
     this.emit("update");
     this.scheduleSave();
@@ -403,7 +670,7 @@ export class DownloadQueue extends EventEmitter {
 
   /** Empty the entire queue: abort in-flight downloads and drop every item. */
   clearAll(): void {
-    this.gatherController?.abort();
+    this.abortGathers();
     for (const c of this.controllers.values()) c.abort();
     this.controllers.clear();
     this.pausing.clear();
@@ -420,7 +687,10 @@ export class DownloadQueue extends EventEmitter {
     this.permanentStreaks.clear();
     this.failingSource = null;
     this.stopped = false;
+    this.consecutiveErrors = 0;
+    this.blockedUntilSuccess = false;
     this.runStartedAt = null;
+    this.clearPaceTimer();
     this.emit("update");
     this.scheduleSave();
   }
@@ -450,19 +720,26 @@ export class DownloadQueue extends EventEmitter {
     this.rateLimited = false;
     this.rateLimitReason = "";
     this.consecutiveErrors = 0;
+    this.blockedUntilSuccess = false;
     this.emit("update");
     this.scheduleSave();
     this.pump();
   }
 
-  /** Re-queue everything that failed (clears the error). */
-  retryFailed(): void {
+  /**
+   * Re-queue every failure a retry could fix (clears the error). Dead tracks
+   * stay failed: yt-dlp only updates at launch, so this session would fail
+   * them the same way again. `all` takes them too, remembered ones included,
+   * for when something outside changed (a VPN, a sign-in, a re-upload).
+   */
+  retryFailed(all = false): void {
     let any = false;
     for (const i of this.items) {
-      if (i.status === "error") {
+      if (i.status === "error" && (all || !isDead(i))) {
         i.status = "pending";
         i.error = undefined;
         i.percent = 0;
+        i.remembered = undefined;
         any = true;
       }
     }
@@ -471,6 +748,7 @@ export class DownloadQueue extends EventEmitter {
     this.rateLimited = false;
     this.rateLimitReason = "";
     this.consecutiveErrors = 0;
+    this.blockedUntilSuccess = false;
     this.emit("update");
     this.scheduleSave();
     this.pump();
@@ -487,6 +765,7 @@ export class DownloadQueue extends EventEmitter {
     this.rateLimitReason = reason;
     this.stopped = true;
     this.consecutiveErrors = 0;
+    this.clearPaceTimer();
     for (const i of this.items) {
       if (i.status === "pending") {
         i.status = "paused";
@@ -514,6 +793,8 @@ export class DownloadQueue extends EventEmitter {
   private noteSourceSuccess(label: string): void {
     this.permanentStreaks.delete(label);
     if (this.failingSource === label) this.failingSource = null;
+    // Something got through, so the host is answering: full width again.
+    this.blockedUntilSuccess = false;
   }
 
   /** Folder where this item should live when it came from a playlist/set. */
@@ -532,7 +813,72 @@ export class DownloadQueue extends EventEmitter {
   private isInRequestedFolder(existing: Track, item: EnqueueInput | QueueItem): boolean {
     const folder = this.playlistFolder(item);
     if (!folder) return true;
-    return resolve(dirname(existing.filePath)) === resolve(folder);
+    // By the file system's own rule: a playlist renamed only by letter case
+    // is still the same folder on Windows.
+    return samePath(dirname(existing.filePath), folder);
+  }
+
+  /**
+   * The copy an earlier pass materialized into the requested folder, while the
+   * library still holds it (under the id materializeExisting mints). It sits
+   * under the song's own file name, or under the one carrying its id when a
+   * different track already had that name there.
+   */
+  private copyInRequestedFolder(
+    existing: Track,
+    item: EnqueueInput | QueueItem,
+  ): Track | undefined {
+    const folder = this.playlistFolder(item);
+    if (!folder) return undefined;
+    const name = basename(existing.filePath);
+    for (const n of [name, distinctName(name, existing.sourceTrackId)]) {
+      const copy = this.library.get(
+        libId("local", relative(this.config.libraryDir, join(folder, n))),
+      );
+      if (copy) return copy;
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a different track's own entry already holds this file. One track,
+   * one file: a name that is taken is never reused for another song. A file
+   * the user added by hand doesn't count, a download that lands on one adopts
+   * it.
+   */
+  private heldByAnotherTrack(
+    file: string,
+    item: EnqueueInput | QueueItem,
+  ): boolean {
+    return this.library
+      .all()
+      .some(
+        (t) =>
+          t.source !== "local" &&
+          !(t.source === item.source && t.sourceTrackId === item.track.id) &&
+          samePath(t.filePath, file),
+      );
+  }
+
+  /** The file a finished download left on disk, if it can be found. */
+  private async locate(
+    res: DownloadResult,
+    item: QueueItem,
+  ): Promise<string | undefined> {
+    if (res.status !== "downloaded" || !res.meta) return undefined;
+    // Never index a song the player can't open: if the reported file isn't
+    // actually on disk, surface it as a failure instead of a dead row. The
+    // printed path can disagree with disk (a legacy-codepage pipe mangled
+    // the name, or `-x` reported the source container's extension while the
+    // kept file carries the extracted codec's), so resolve the real file
+    // (exact → mangled-name → same-stem/any-audio-ext) before failing.
+    // Yield so stdin/player keys can run before a heavy directory scan.
+    await new Promise<void>((r) => setImmediate(r));
+    const m = res.meta;
+    return findDownloadedFile(m.filepath, {
+      title: m.track ?? m.title ?? item.track.title,
+      artist: m.artist ?? m.uploader ?? item.track.artist,
+    });
   }
 
   /**
@@ -542,10 +888,7 @@ export class DownloadQueue extends EventEmitter {
    * should leave that set complete on disk even when some songs were saved before.
    */
   private async materializeExisting(item: QueueItem): Promise<boolean> {
-    const get = (this.library as Library & { get?: (id: string) => Track | undefined }).get;
-    const existing = typeof get === "function"
-      ? get.call(this.library, libId(item.source, item.track.id, item.track.owner))
-      : undefined;
+    const existing = this.savedTrack(item);
     const folder = this.playlistFolder(item);
     if (!existing || !folder) return false;
     if (this.isInRequestedFolder(existing, item)) {
@@ -564,7 +907,12 @@ export class DownloadQueue extends EventEmitter {
     }
 
     const source = existing.filePath;
-    const target = join(folder, basename(source));
+    // A different track may own this name here already; the copy then carries
+    // its id instead of passing for that track's file.
+    const plain = join(folder, basename(source));
+    const target = this.heldByAnotherTrack(plain, item)
+      ? join(folder, distinctName(basename(source), existing.sourceTrackId))
+      : plain;
     try {
       await fs.mkdir(folder, { recursive: true });
       await fs.copyFile(source, target, fsConstants.COPYFILE_EXCL);
@@ -650,9 +998,20 @@ export class DownloadQueue extends EventEmitter {
     for (const i of this.items) if (i.status === "paused") this.resume(i.id);
   }
 
-  /** Restore a persisted queue from a previous session. */
-  restore(persisted: PersistedItem[]): void {
-    for (const p of restorableItems(persisted, this.library)) {
+  /** Restore a persisted queue from a previous session, pacing budget included. */
+  restore(saved: SavedQueue): void {
+    const now = Date.now();
+    // A start stamped ahead of the clock would never age out, so it goes too.
+    this.youtubeStarts = saved.youtubeStarts
+      .filter((t) => t <= now && now - t < HOUR_MS)
+      .sort((a, b) => a - b);
+    // A dead track nothing has listed for 90 days is forgotten.
+    for (const [id, d] of Object.entries(saved.dead ?? {})) {
+      if (typeof d?.last === "number" && now - d.last < 2160 * HOUR_MS) {
+        this.dead[id] = d;
+      }
+    }
+    for (const p of restorableItems(saved.items, this.library)) {
       this.items.push({
         id: `q${++counter}`,
         source: p.source,
@@ -670,22 +1029,46 @@ export class DownloadQueue extends EventEmitter {
   /**
    * Stop for app quit: kill in-flight children and persist the unfinished queue
    * synchronously (downloading → pending) so it resumes from .part next launch.
+   * `save` is false for a process that lost the library to another one, whose
+   * saved queue this would overwrite.
+   *
+   * This is the queue's last write. The rows killed here settle as canceled a
+   * moment later, and a save taken then would leave them out, so a process
+   * that lived on past the debounce would forget what it was downloading.
+   *
+   * True when the queue is on disk as it stands, for a caller with something
+   * else to let go of only then.
    */
-  suspend(): void {
+  suspend(save = true): boolean {
     this.stopped = true;
+    this.suspended = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    this.clearPaceTimer();
     for (const c of this.controllers.values()) c.abort();
+    if (!save) return false;
     try {
-      saveQueueSync(this.items);
+      saveQueueSync(this.items, this.saved(), this.saveFile);
+      return true;
     } catch {
       // best effort on exit
+      return false;
     }
   }
 
   /** Abort everything in flight and drop anything still pending. */
   cancelAll(): void {
     this.stopped = true;
+    // Nothing is on hold after a cancel, so a halt ends with it, and a pause
+    // still settling in run() must land as canceled, not paused. The failure
+    // streak ends too, or the next batch could halt on its first miss.
+    this.rateLimited = false;
+    this.rateLimitReason = "";
+    this.consecutiveErrors = 0;
+    this.pausing.clear();
+    this.clearPaceTimer();
     // Stop the UI's in-flight playlist enumeration from re-feeding the queue.
-    this.gatherController?.abort();
+    this.abortGathers();
     for (const item of this.items) {
       if (item.status === "pending" || item.status === "paused") {
         item.status = "canceled";
@@ -722,41 +1105,62 @@ export class DownloadQueue extends EventEmitter {
    * starts downloads while a canceled batch's stragglers can't revive the queue.
    */
   beginGather(): AbortSignal {
-    this.gatherController = new AbortController();
-    return this.gatherController.signal;
+    const controller = new AbortController();
+    this.gathers.set(controller.signal, controller);
+    return controller.signal;
   }
 
   /**
-   * Signatures of every library entry, cached until the library changes.
-   * Callers must treat the returned set as read-only: batch-local signatures
-   * belong in their own layer, or the cache would leak this batch's state
-   * into the next.
+   * The gather behind `signal` has listed everything it will. Until then the
+   * batch is not over, however quiet the queue is between two playlists.
    */
-  private ownedSignatureSet(): Set<string> {
+  endGather(signal: AbortSignal): void {
+    if (this.gathers.delete(signal)) this.emit("update");
+  }
+
+  private abortGathers(): void {
+    for (const controller of this.gathers.values()) controller.abort();
+    this.gathers.clear();
+  }
+
+  /**
+   * Names of every library entry, cached until the library changes. Callers
+   * must treat the returned map as read-only: batch-local names belong in
+   * their own layer, or the cache would leak this batch's state into the next.
+   */
+  private ownedNames(): NameHolders {
     const getVersion = (this.library as Library & { getVersion?: () => number })
       .getVersion;
     const version =
       typeof getVersion === "function" ? getVersion.call(this.library) : 0;
-    if (!this.librarySignatures || this.librarySignaturesVersion !== version) {
-      const set = new Set<string>();
-      for (const t of this.library.all()) set.add(trackSignature(t));
-      this.librarySignatures = set;
-      this.librarySignaturesVersion = version;
+    if (!this.libraryNames || this.libraryNamesVersion !== version) {
+      const names: NameHolders = new Map();
+      for (const t of this.library.all()) noteName(names, nameKey(t), t.source);
+      this.libraryNames = names;
+      this.libraryNamesVersion = version;
     }
-    return this.librarySignatures;
+    return this.libraryNames;
   }
+
   /**
-   * Add tracks to the queue while de-duping against the library, current
-   * queue, and same-title/artist matches from other sources. The return tells UI
-   * how many were actually added vs skipped as duplicates, while separating
-   * already-saved playlist materialization from genuinely new downloads.
+   * Add tracks to the queue while de-duping against the library and the
+   * current queue. A track is known by its id. A name only stands in where no
+   * id is shared (see holdsSong), so the same song from another source is not
+   * fetched twice. The return tells UI how many were actually added vs skipped
+   * as duplicates, while separating already-saved playlist materialization
+   * from genuinely new downloads.
+   *
+   * `front` puts the new rows ahead of everything still waiting, for a run with
+   * no dashboard whose own links should not sit behind a restored backlog.
    */
-  enqueue(inputs: EnqueueInput[]): {
+  enqueue(inputs: EnqueueInput[], opts: { front?: boolean } = {}): {
     total: number;
     added: number;
     skipped: number;
     alreadySaved: number;
     newTracks: number;
+    /** Tracks left alone because they failed for good not long ago. */
+    unavailable: number;
   } {
     if (this.items.length === 0) {
       this.clearedDone = 0;
@@ -771,13 +1175,13 @@ export class DownloadQueue extends EventEmitter {
     this.rateLimited = false;
     this.rateLimitReason = "";
     const blocked = new Set<string>();
-    // Signatures of songs we already own or have queued, so the *same song*
-    // never downloads twice even under a different id or from another source.
-    // The library-derived set is cached per library version (a multi-playlist
-    // gather calls enqueue once per playlist); queue items and this call's
-    // own additions layer into the separate per-call set.
-    const ownedSignatures = this.ownedSignatureSet();
-    const signatures = new Set<string>();
+    // Names of songs we already own or have queued, so the same song from
+    // another source is not fetched twice. The library-derived map is cached
+    // per library version (a multi-playlist gather calls enqueue once per
+    // playlist); queue items and this call's own additions layer into the
+    // separate per-call map.
+    const ownedNames = this.ownedNames();
+    const queuedNames: NameHolders = new Map();
     for (const i of this.items) {
       if (
         i.status === "pending" ||
@@ -786,7 +1190,10 @@ export class DownloadQueue extends EventEmitter {
         i.status === "skipped"
       ) {
         blocked.add(libId(i.source, i.track.id, i.track.owner));
-        signatures.add(trackSignature({ ...i.track, source: i.source }));
+        noteName(queuedNames, nameKey({ ...i.track, source: i.source }), i.source);
+      } else if (isDead(i)) {
+        // The same track only: the same song from another source may work.
+        blocked.add(libId(i.source, i.track.id, i.track.owner));
       }
     }
 
@@ -794,19 +1201,31 @@ export class DownloadQueue extends EventEmitter {
     let skipped = 0;
     let alreadySaved = 0;
     let newTracks = 0;
+    let unavailable = 0;
+    const now = Date.now();
     // Feed positions to restamp onto already-saved tracks: "download all"
     // re-lists every playlist, so each pass self-heals stored order for free.
     const heals: Track[] = [];
+    const fresh: QueueItem[] = [];
     for (const inp of inputs) {
       const id = libId(inp.source, inp.track.id, inp.track.owner);
-      const sig = trackSignature({ ...inp.track, source: inp.source });
+      const name = nameKey({ ...inp.track, source: inp.source });
+      const ownedByName = holdsSong(ownedNames, name, inp.source);
       const inLibrary = this.library.has(id);
       const existing = inLibrary ? this.library.get(id) : undefined;
+      const dead = this.dead[id];
+      // What this playlist's folder already holds of the song: the entry
+      // itself, or the copy an earlier pass made of one saved elsewhere.
+      // Without the copy, every re-sync queued it again and called it saved.
+      const here = !existing
+        ? undefined
+        : this.isInRequestedFolder(existing, inp)
+          ? existing
+          : this.copyInRequestedFolder(existing, inp);
       if (
         existing &&
         !blocked.has(id) &&
-        (!this.isInRequestedFolder(existing, inp) ||
-          needsTitleHeal(existing.title))
+        (!here || needsTitleHeal(existing.title))
       ) {
         // Already downloaded elsewhere, but this playlist folder is incomplete
         // (queue a local copy operation rather than hiding the track as a
@@ -815,39 +1234,62 @@ export class DownloadQueue extends EventEmitter {
       } else if (
         inLibrary ||
         blocked.has(id) ||
-        ownedSignatures.has(sig) ||
-        signatures.has(sig)
+        ownedByName ||
+        holdsSong(queuedNames, name, inp.source)
       ) {
-        if (inLibrary || ownedSignatures.has(sig)) alreadySaved++;
+        if (inLibrary || ownedByName) alreadySaved++;
         if (
-          existing &&
+          here &&
           inp.track.playlistTitle &&
           inp.track.position !== undefined &&
-          existing.playlistPos !== inp.track.position &&
-          this.isInRequestedFolder(existing, inp)
+          here.playlistPos !== inp.track.position
         ) {
           // Lives in this folder under a stale (or missing) feed position. A
           // track saved in another folder keeps that playlist's position; its
-          // copy here gets stamped by materialize instead.
-          heals.push({ ...existing, playlistPos: inp.track.position });
+          // copy here is the one restamped.
+          heals.push({ ...here, playlistPos: inp.track.position });
         }
         skipped++;
+        continue;
+      } else if (dead && now < dead.last + deadWaitMs(dead)) {
+        // Failed for good and not due another look: a settled row, no attempt.
+        this.items.push({
+          id: `q${++counter}`,
+          source: inp.source,
+          sourceLabel: inp.sourceLabel,
+          track: inp.track,
+          status: "error",
+          percent: 0,
+          error: dead.error,
+          remembered: true,
+        });
+        blocked.add(id);
+        unavailable++;
         continue;
       } else {
         newTracks++;
       }
       blocked.add(id);
-      signatures.add(sig);
-      this.items.push({
+      noteName(queuedNames, name, inp.source);
+      fresh.push({
         id: `q${++counter}`,
         source: inp.source,
         sourceLabel: inp.sourceLabel,
         track: inp.track,
         status: "pending",
         percent: 0,
+        front: opts.front,
       });
       added++;
     }
+
+    // Front rows go ahead of the first waiting row that did not ask for the
+    // same, so several links from one caller keep their own order.
+    const waiting = (i: QueueItem): boolean =>
+      !i.front && (i.status === "pending" || i.status === "paused");
+    const at = opts.front ? this.items.findIndex(waiting) : -1;
+    const n = at < 0 ? this.items.length : at;
+    this.items = [...this.items.slice(0, n), ...fresh, ...this.items.slice(n)];
 
     if (heals.length > 0) {
       // One notify + one atomic index write for the whole listing.
@@ -861,15 +1303,66 @@ export class DownloadQueue extends EventEmitter {
     this.emit("update");
     this.scheduleSave();
     this.pump();
-    return { total: inputs.length, added, skipped, alreadySaved, newTracks };
+    const total = inputs.length;
+    return { total, added, skipped, alreadySaved, newTracks, unavailable };
+  }
+
+  /** Milliseconds until the next YouTube-backed download may start; 0 is now. */
+  private youtubeWaitMs(now = Date.now()): number {
+    while (
+      this.youtubeStarts.length > 0 &&
+      now - this.youtubeStarts[0]! >= HOUR_MS
+    ) {
+      this.youtubeStarts.shift();
+    }
+    if (this.youtubeStarts.length < youtubeBurst()) return 0;
+    const last = this.youtubeStarts[this.youtubeStarts.length - 1]!;
+    return Math.max(0, last + youtubeGapMs() - now);
+  }
+
+  /**
+   * Whether starting this item spends YouTube budget. A track already in the
+   * library only copies a local file, so it never waits and never counts.
+   */
+  private spendsYoutubeBudget(item: QueueItem): boolean {
+    return (
+      isYoutubeBacked(item.source) &&
+      !this.library.has(libId(item.source, item.track.id, item.track.owner))
+    );
+  }
+
+  private clearPaceTimer(): void {
+    if (!this.paceTimer) return;
+    clearTimeout(this.paceTimer);
+    this.paceTimer = null;
   }
 
   private pump(): void {
-    if (this.stopped) return;
-    const limit = Math.max(1, this.concurrency);
+    if (this.stopped || this.suspended) return;
+    // Only gates new starts: whatever is already running is left alone.
+    const limit = this.blockedUntilSuccess ? 1 : Math.max(1, this.concurrency);
     while (this.active < limit) {
-      const next = this.items.find((i) => i.status === "pending");
-      if (!next) break;
+      const wait = this.youtubeWaitMs();
+      const next = this.items.find(
+        (i) =>
+          i.status === "pending" && (wait === 0 || !this.spendsYoutubeBudget(i)),
+      );
+      if (!next) {
+        // Only paced YouTube work is left: come back when the gap closes.
+        // Not unref'd, because a run with no dashboard has to stay alive on it.
+        if (
+          wait > 0 &&
+          !this.paceTimer &&
+          this.items.some((i) => i.status === "pending")
+        ) {
+          this.paceTimer = setTimeout(() => {
+            this.paceTimer = null;
+            this.pump();
+          }, wait);
+          this.emit("update");
+        }
+        break;
+      }
       void this.run(next);
     }
   }
@@ -880,11 +1373,13 @@ export class DownloadQueue extends EventEmitter {
    * loop retries the whole attempt a couple of times before giving up). A
    * rate-limit comes back as a status (not a throw) and is returned as-is so the
    * whole-batch auto-pause still fires; aborts (cancel/pause) stop immediately.
+   * `onRetry` fires before each backoff, so the row can say it is waiting.
    */
   private async downloadWithRetry(
     params: DownloadParams,
     signal: AbortSignal,
     onProgress: (p: DownloadProgress) => void,
+    onRetry: () => void,
     maxRetries = 2,
   ): Promise<DownloadResult> {
     // Backoff base, overridable via env so tests can run retries with no delay.
@@ -897,14 +1392,32 @@ export class DownloadQueue extends EventEmitter {
       } catch (e) {
         if (signal.aborted) return { status: "canceled" };
         lastError = e;
+        const message = e instanceof Error ? e.message : String(e);
         // A permanently dead track (removed/private/404) can't succeed on a
         // retry, so don't burn attempts or backoff delay on it.
-        if (isPermanentTrackError(e instanceof Error ? e.message : String(e))) {
+        if (isPermanentTrackError(message)) {
           break;
         }
+        if (isSourceBlockedError(message)) {
+          // On the first refusal, not after this track has spent all three
+          // attempts: waiting 20 to 40 seconds before narrowing would leave
+          // the other workers crowding the host for that whole window, which
+          // is the burst this is here to stop.
+          this.blockedUntilSuccess = true;
+        }
         if (attempt < maxRetries) {
-          // Short, growing backoff that aborts early on cancel/pause.
-          await this.abortableSleep(baseMs * (attempt + 1), signal);
+          onRetry();
+          // A source block needs a wait that outlasts its cooldown; every
+          // other transient error keeps the short, growing backoff. Both abort
+          // early on cancel/pause.
+          // Scaled only so tests need not sit through a real cooldown.
+          const blockedScale = Number(process.env.SOUNDCLI_BLOCKED_SCALE ?? 1);
+          await this.abortableSleep(
+            isSourceBlockedError(message)
+              ? blockedBackoffMs(attempt) * blockedScale
+              : baseMs * (attempt + 1),
+            signal,
+          );
           if (signal.aborted) return { status: "canceled" };
           continue;
         }
@@ -955,6 +1468,20 @@ export class DownloadQueue extends EventEmitter {
     });
   }
 
+  /** The library entry behind an item that was already saved, if any. */
+  private savedTrack(item: QueueItem): Track | undefined {
+    const get = (this.library as Library & { get?: (id: string) => Track | undefined }).get;
+    return typeof get === "function"
+      ? get.call(this.library, libId(item.source, item.track.id, item.track.owner))
+      : undefined;
+  }
+
+  /**
+   * Run one item to a settled state. Emits "item" with the item, its library
+   * entry when it has one, and whether the library already held it (so nothing
+   * was downloaded). Finished rows leave the list at once, so a listener that
+   * wants each outcome (a run with no dashboard) needs the event.
+   */
   private async run(item: QueueItem): Promise<void> {
     // Already in the library (a stale/restored item, or a dup enqueued before
     // its twin finished): skip instantly without touching the network, so a
@@ -971,6 +1498,7 @@ export class DownloadQueue extends EventEmitter {
         item.error = e instanceof Error ? e.message : String(e);
         this.logFailure(item, item.error);
       }
+      this.emit("item", item, this.savedTrack(item), true);
       this.clearIfFinished(item);
       this.emit("update");
       this.scheduleSave();
@@ -979,11 +1507,13 @@ export class DownloadQueue extends EventEmitter {
     // Open a fresh ETA run window the moment work resumes from idle.
     if (this.runStartedAt === null) {
       this.runStartedAt = Date.now();
-      this.runDoneBaseline = this.items.filter(
-        (i) => i.status === "done",
-      ).length;
+      // Same measure as the numerator: finished rows fold into the cleared
+      // counters almost immediately, so counting live items here left the
+      // baseline at zero while the numerator kept climbing.
+      this.runFinishedBaseline = this.stats().finished;
     }
     this.active++;
+    if (isYoutubeBacked(item.source)) this.youtubeStarts.push(Date.now());
     item.status = "downloading";
     this.emit("update");
     this.scheduleSave();
@@ -1010,6 +1540,7 @@ export class DownloadQueue extends EventEmitter {
     this.controllers.set(item.id, controller);
     const isSpotify = item.source === "spotify";
     let lastEmit = 0;
+    let saved: Track | undefined;
 
     // Resolve the exact YouTube URL for Spotify tracks lazily, at download time
     // (like spotDL's search_and_download). On no confident match we fall back to
@@ -1032,58 +1563,78 @@ export class DownloadQueue extends EventEmitter {
     }
 
     try {
-      const res = await this.downloadWithRetry(
-        {
-          url,
-          config: this.config,
-          sourceLabel: item.sourceLabel,
-          fixedStem: isSpotify
-            ? `${item.track.artist ?? "Unknown Artist"} - ${item.track.title}`
-            : undefined,
-          playlistName: isSpotify
-            ? (item.track.playlistTitle ?? "Spotify")
-            : item.track.playlistTitle,
-          owner: item.track.owner,
-          signal: controller.signal,
-        },
-        controller.signal,
-        (p) => {
-          if (p.percent !== undefined) item.percent = p.percent;
-          if (p.speed !== undefined) item.speed = p.speed;
-          if (p.eta !== undefined) item.eta = p.eta;
-          const now = Date.now();
-          if (now - lastEmit > 250) {
-            lastEmit = now;
+      const fetch = (distinct = false): Promise<DownloadResult> =>
+        this.downloadWithRetry(
+          {
+            url,
+            config: this.config,
+            sourceLabel: item.sourceLabel,
+            fixedStem: isSpotify
+              ? `${item.track.artist || "Unknown Artist"} - ${item.track.title}`
+              : undefined,
+            playlistName: isSpotify
+              ? (item.track.playlistTitle ?? "Spotify")
+              : item.track.playlistTitle,
+            owner: item.track.owner,
+            distinct,
+            signal: controller.signal,
+          },
+          controller.signal,
+          (p) => {
+            item.retrying = false;
+            if (p.percent !== undefined) item.percent = p.percent;
+            if (p.speed !== undefined) item.speed = p.speed;
+            if (p.eta !== undefined) item.eta = p.eta;
+            const now = Date.now();
+            if (now - lastEmit > 250) {
+              lastEmit = now;
+              this.emit("update");
+            }
+          },
+          () => {
+            item.retrying = true;
             this.emit("update");
-          }
-        },
-      );
+          },
+        );
+      let res = await fetch();
+      let found = await this.locate(res, item);
+      // Spotify names its own files from the catalog, where one name is one
+      // song; everywhere else a name another track holds is not ours to take.
+      if (found && !isSpotify && this.heldByAnotherTrack(found, item)) {
+        if (res.meta && samePath(found, res.meta.filepath)) {
+          // yt-dlp keeps a file that is already there and reports it as this
+          // download, so nothing was fetched. Once more, under a name that
+          // carries the id.
+          res = await fetch(true);
+          found = await this.locate(res, item);
+          if (found && this.heldByAnotherTrack(found, item)) found = undefined;
+        } else {
+          // A loose match that landed on another song's file was never this
+          // track's: fail the row rather than index someone else's audio.
+          found = undefined;
+        }
+      }
 
       if (res.status === "ratelimited") {
         // Don't fail it: keep it (with its .part) and pause the whole queue.
         item.status = "paused";
-        this.onRateLimited(item.sourceLabel);
+        const reason = res.reason === "botgate" ? BOT_GATE : RATE_LIMITED;
+        // The only trace a rate limit leaves: the track never fails, so
+        // without this line the log cannot say how often a platform stopped us.
+        this.logFailure(
+          item,
+          `queue halted (${reason}): ${res.detail ?? "no detail"}`,
+        );
+        this.onRateLimited(reason);
       } else if (res.status === "canceled") {
         // Distinguish a pause (keep it, resumable) from a real cancel.
         item.status = this.pausing.has(item.id) ? "paused" : "canceled";
         item.percent = item.status === "paused" ? item.percent : 0;
       } else if (res.status === "downloaded" && res.meta) {
         const m = res.meta;
-        // Never index a song the player can't open: if the reported file isn't
-        // actually on disk, surface it as a failure instead of a dead row. The
-        // printed path can disagree with disk (a legacy-codepage pipe mangled
-        // the name, or `-x` reported the source container's extension while the
-        // kept file carries the extracted codec's), so resolve the real file
-        // (exact → mangled-name → same-stem/any-audio-ext) before failing.
-        // Yield so stdin/player keys can run before a heavy directory scan.
-        await new Promise<void>((r) => setImmediate(r));
-        const found = await findDownloadedFile(m.filepath, {
-          title: m.track ?? m.title ?? item.track.title,
-          artist: m.artist ?? m.uploader ?? item.track.artist,
-        });
         if (!found) {
           item.status = "error";
-          item.error = `finished but the file is missing on disk (${basename(m.filepath)})`;
+          item.error = `${MISSING_ON_DISK} (${basename(m.filepath)})`;
           this.logFailure(item, `missing on disk; yt-dlp reported: ${m.filepath}`);
         } else {
           m.filepath = found;
@@ -1108,9 +1659,12 @@ export class DownloadQueue extends EventEmitter {
                 spotifyId: item.track.id,
               }
             : {
-                id: libId(item.source, m.id, item.track.owner),
+                // Under the id the feed listed it by, which is the id the
+                // next sync asks for: yt-dlp's own may differ on some sites,
+                // and an entry filed under that one is never found again.
+                id: libId(item.source, item.track.id, item.track.owner),
                 source: item.source,
-                sourceTrackId: m.id,
+                sourceTrackId: item.track.id,
                 // Meta can echo a bare track id (or nothing) for api-v2
                 // stubs; never index that when the enqueued entry knows the
                 // real name. Last resort stays as-is so a finished download
@@ -1127,9 +1681,14 @@ export class DownloadQueue extends EventEmitter {
                 playlist: m.playlist_title ?? item.track.playlistTitle,
                 playlistPos: item.track.position,
                 owner: item.track.owner,
+                // No owner means a pasted link, which the owner migration
+                // must not take for a download from before owners existed.
+                ...(item.track.owner ? {} : { fromLink: true as const }),
                 addedAt,
               };
           await this.library.upsert(track);
+          saved = track;
+          delete this.dead[libId(item.source, item.track.id, item.track.owner)];
           item.percent = 100;
           item.status = "done";
           this.consecutiveErrors = 0;
@@ -1145,21 +1704,40 @@ export class DownloadQueue extends EventEmitter {
       item.status = "error";
       item.error = e instanceof Error ? e.message : String(e);
       this.logFailure(item, item.error);
-      // A run of TRANSIENT failures almost always means we're being throttled
-      // or blocked, so pause the whole queue (resumable) instead of failing
-      // the rest silently. Permanently dead tracks say nothing about the
-      // platform, so they neither count toward nor reset the streak; they
-      // feed their own per-source streak instead, which raises the
-      // stale-downloader notice without ever pausing.
-      if (!isPermanentTrackError(item.error)) {
-        this.consecutiveErrors++;
-        if (this.consecutiveErrors >= failureStreakLimit() && !this.rateLimited) {
-          this.onRateLimited("repeated errors");
+      // A run of failures means the rest of the batch is very likely to fail
+      // the same way, so pause the whole queue (resumable) rather than burn
+      // through hundreds of rows: that is what the user would do by hand,
+      // several minutes later. The kind of failure picks which banner shows.
+      //
+      // Dead tracks stay out of the count: they are the track's fault, and six
+      // DRM songs in a row once parked a hundred healthy ones under a "missing
+      // tracks" banner. They don't reset it either, so one landing between two
+      // timeouts can't hide a real streak; only a success does.
+      if (!isPermanentTrackError(item.error)) this.consecutiveErrors++;
+      if (isSourceBlockedError(item.error)) {
+        // Stop crowding a host that is refusing; one success reopens it.
+        this.blockedUntilSuccess = true;
+      }
+      if (this.consecutiveErrors >= failureStreakLimit() && !this.rateLimited) {
+        const reason = streakReason(item.error);
+        this.logFailure(
+          item,
+          `queue halted (${reason}) after ${this.consecutiveErrors} failures in a row`,
+        );
+        this.onRateLimited(reason);
+      }
+      if (isDead(item) && !isSourceBlockedError(item.error)) {
+        const named = NAMED_REASON.test(item.error);
+        // Only bare misses (unavailable, 404) hint at a stale extractor; a
+        // platform naming the reason is telling the truth about that one track.
+        if (!named) this.notePermanentFailure(item.sourceLabel);
+        // Left alone from here (see deadWaitMs), unless that hint is up: then
+        // the downloader may be what is broken, not the track.
+        if (named || this.failingSource !== item.sourceLabel) {
+          const id = libId(item.source, item.track.id, item.track.owner);
+          const fails = (this.dead[id]?.fails ?? 0) + 1;
+          this.dead[id] = { fails, last: Date.now(), error: item.error };
         }
-      } else if (!/drm/i.test(item.error)) {
-        // DRM is the platform telling the truth about the track, not a sign
-        // of a stale extractor, so it never feeds the out-of-date hint.
-        this.notePermanentFailure(item.sourceLabel);
       }
     } finally {
       this.controllers.delete(item.id);
@@ -1167,6 +1745,9 @@ export class DownloadQueue extends EventEmitter {
       this.active--;
       item.speed = undefined;
       item.eta = undefined;
+      item.retrying = false;
+      // A paused row is on hold, not settled; it reports when it finishes.
+      if (item.status !== "paused") this.emit("item", item, saved, false);
       this.clearIfFinished(item);
       this.emit("update");
       this.scheduleSave();

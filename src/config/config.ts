@@ -4,6 +4,7 @@ import { parseSpotifyInput } from "../sources/spotify/public";
 import { normalizeSpotifyHandle } from "../sources/spotify/handle";
 import { configFile, defaultLibraryDir } from "./paths";
 import { resolveDefaultLibraryDir } from "./music-dir";
+import { DEFAULT_AUDIO_FORMAT, type AudioFormat } from "../ytdlp/args";
 
 export interface Config {
   /** Where downloaded audio files live. */
@@ -39,6 +40,11 @@ export interface Config {
    * system player on play, since a terminal can't show video. Unset = audio.
    */
   downloadVideo?: boolean;
+  /**
+   * Container every download lands in. Optional so a config written before
+   * the setting existed still reads as the m4a default.
+   */
+  audioFormat?: AudioFormat;
 }
 
 /** Drop deprecated keys before returning config or writing it to disk. */
@@ -59,6 +65,7 @@ export const defaultConfig: Config = {
   keybinds: undefined,
   theme: undefined,
   downloadVideo: undefined,
+  audioFormat: DEFAULT_AUDIO_FORMAT,
 };
 
 export async function loadConfig(): Promise<Config> {

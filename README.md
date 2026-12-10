@@ -51,9 +51,9 @@ Then it asks where your music comes from. Pick **YouTube**, **SoundCloud**, or *
 
 ## Your library, kept in order
 
-Every track downloads in its original quality, with album artwork and artist details included, and gets sorted into folders automatically so your collection stays organized. Almost any link works: playlists, albums, artist profiles, your likes, or a single song. Public Spotify playlists and albums work without signing in.
+Every track downloads at the best quality its source streams in your library's format, with album artwork and artist details included, and gets sorted into folders automatically so your collection stays organized. Almost any link works: playlists, albums, artist profiles, your likes, or a single song. Public Spotify playlists and albums work without signing in, and each of their songs is matched and downloaded from YouTube.
 
-It never downloads the same song twice, and if you close it mid-download, it picks up where it left off next time. Once a track is saved, it's there for good. You can rename tracks and playlists directly from the interface to keep everything tidy.
+It never downloads the same song twice, and if you close it mid-download, it picks up where it left off next time. A song that can't be downloaded (removed, private, copy-protected) is remembered and left alone instead of failing again on every run. Press `F` in Downloads to try those again. Long YouTube playlists download at a steady pace rather than all at once, because YouTube blocks downloads that come too fast. Once a track is saved, it's there for good. You can rename tracks and playlists directly from the interface to keep everything tidy.
 
 **Settings → Download new songs** checks every source you've saved and queues anything new, in one press — no need to walk through the pickers again.
 
@@ -69,6 +69,60 @@ If you pay for YouTube Premium or SoundCloud Go+, turn on **Settings → Browser
 ## Playing it back
 
 Everything runs from the keyboard, with controls that are quick to pick up. Press `?` anytime for the full list of keys. The bar along the bottom of the screen only shows the few that matter right now, so there's nothing to memorize.
+
+
+## Without the dashboard
+
+Music CLI can also download without opening anything, which is what you want from a script, a scheduled task, or another program. Give `add` one or more links and it downloads them, prints what happened, and exits:
+
+```sh
+music-cli add https://soundcloud.com/artist/track
+```
+
+It is the same downloader the dashboard uses, so everything above still holds: songs land in the same folders, nothing downloads twice, and a run that gets cut off picks up where it left off next time. The links you pass go first, ahead of anything an earlier session left unfinished.
+
+A link can be a single song, a playlist, an album, a SoundCloud likes page, or everything an artist has posted (their `/tracks` page on SoundCloud, a channel's `/videos` page on YouTube). A whole profile is a lot of music to pull in by accident, so `add` only takes one when you add `--all`:
+
+```sh
+music-cli add https://soundcloud.com/artist --all
+```
+
+If Music CLI is already open, `add` hands the links to it and returns once it has them, usually within a couple of seconds, and the songs show up in its Download section. If you open Music CLI while an `add` is still running in the background, that run saves its place and steps aside, and the dashboard carries on with the same downloads.
+
+Run the same line on a schedule to keep a playlist or your likes in step. Each run only fetches what is new.
+
+To follow a link from now on instead, `watch` it. Music CLI notes what the link holds today and leaves all of that alone, and `sync` downloads only what shows up later, on every link you watch:
+
+```sh
+music-cli watch https://soundcloud.com/artist/tracks --into "Liked Songs"
+music-cli sync
+```
+
+`--into` names a folder in your own collection, made if it is not there yet, so an artist's new songs can land right beside your likes. It works on `add` too. Put `sync` on a schedule and one run checks every watched link. `music-cli watch` by itself lists them, and `unwatch` forgets one without touching what it saved.
+
+### For scripts
+
+With `--json`, `add` and `sync` print one JSON object per line:
+
+| Event | When | Fields |
+|---|---|---|
+| `link` | A link was read and queued | `link`, `tracks`, `new`, `saved`, plus `unavailable` when songs were left alone and `error` when it could not be read |
+| `track` | A song finished | `status` (`saved`, `exists` or `failed`), `source`, `title`, `artist`, `file`, plus `reason`, `detail` and `permanent` on a failure |
+| `handoff` | The links went to a Music CLI that was already running | `owner` (`tui` for the dashboard, `headless` for another `add` or `sync`) |
+| `done` | The run is over | `saved`, `exists`, `failed`, `halted`, `exit` |
+
+`done` is always the last line, after a `handoff` too. `halted` is `null` unless the run stopped early, and then it names the reason. Setup messages go to stderr, so stdout carries nothing but these lines.
+
+The exit code says how it ended:
+
+| Code | Meaning |
+|---|---|
+| 0 | Finished, or handed to a running Music CLI. Songs that are gone for good (removed, private, copy-protected) are reported but do not fail the run. |
+| 1 | Something failed that another try could fix, a link could not be read, or setup failed. |
+| 2 | The command was wrong: no link, an unknown option, or a profile without `--all`. |
+| 75 | Stopped early with its place saved, because the site started refusing downloads or the dashboard took over. Run it again later. |
+| 130 | Interrupted with Ctrl+C, with its place saved. |
+| 143 | Killed by another program, with its place saved. |
 
 ## Contributing
 

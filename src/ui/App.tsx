@@ -10,6 +10,8 @@ import { loadConfig, saveConfig, type Config } from "../config/config";
 import { promises as fs } from "node:fs";
 import { DownloadQueue } from "../download/queue";
 import { loadQueue } from "../download/persist";
+import { holdForDashboard, type DashboardHold } from "../cli/handoff";
+import { TICK_MS } from "../cli/instance";
 import { Library as LibraryStore } from "../library/library";
 import { migrateOwnerLayout } from "../library/migrate";
 import { reconcileLibrary } from "../library/reconcile";
@@ -124,6 +126,9 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
   const [bootAttempt, setBootAttempt] = useState(0);
   // Guards the bootstrap effect against overlapping runs across retries.
   const booting = useRef(false);
+  // This dashboard's hold on the library and queue (see cli/handoff). While
+  // another dashboard has the claim this one runs as before and keeps trying.
+  const hold = useRef<DashboardHold | null>(null);
   // Clears the transient "couldn't set up the player" line; cleaned on unmount.
   const mpvStatusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
@@ -195,6 +200,11 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
       // skip the welcome tour and drop straight into downloading it (the
       // saveConfig below persists the flag).
       if (initialAdd) cfg.firstRunComplete = true;
+      // One process owns the library and queue. A background `music-cli add`
+      // holding them saves its queue and steps aside, and the restore below
+      // then carries that queue on in plain sight. Settled before the library
+      // loads, so nothing read here goes stale under the other writer.
+      if (!hold.current) hold.current = await holdForDashboard();
       const library = await LibraryStore.load();
       // One-time layout migration (pre-owner files move into their handle
       // folder) must finish before anything reads the library; the existence
@@ -313,6 +323,8 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
           })
           .catch(() => {});
       }
+      // From here the hold's tick takes in the links `music-cli add` hands over.
+      hold.current.serve(queue);
       setConfigState(cfg);
       setBoot({ library, binaries, queue, playback, history });
       // Silent drift hygiene (drop dead entries + dupes) runs behind the
@@ -343,9 +355,14 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
       }
       void saveConfig(cfg);
     })()
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : String(e)),
-      )
+      .catch((e: unknown) => {
+        // A dashboard that could not finish setup cannot take links in, so it
+        // lets go of the library: an `music-cli add` then runs on its own instead
+        // of waiting on this screen. A retry claims again.
+        hold.current?.release();
+        hold.current = null;
+        setError(e instanceof Error ? e.message : String(e));
+      })
       .finally(() => {
         booting.current = false;
       });
@@ -364,6 +381,17 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
     },
     [boot],
   );
+
+  // The hold's tick (see holdForDashboard): the claim's heartbeat, and the
+  // inbox for links `music-cli add` hands over. From mount, since a first run can
+  // spend longer fetching tools than a claim may sit untouched.
+  useEffect(() => {
+    const timer = setInterval(
+      () => void hold.current?.tick().catch(() => {}),
+      TICK_MS,
+    );
+    return () => clearInterval(timer);
+  }, []);
 
   // Keep the library in step with disk without a restart: re-link files the
   // user moved or reorganized inside the library folder, adopt hand-added
@@ -406,6 +434,7 @@ export function App({ initialAdd }: { initialAdd?: string } = {}) {
     boot?.queue.suspend();
     boot?.library.flushSync();
     boot?.playback.quit();
+    hold.current?.release();
     exit();
   }, [boot, exit]);
 

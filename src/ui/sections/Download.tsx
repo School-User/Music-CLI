@@ -9,9 +9,7 @@ import { GradientBar } from "../components/GradientBar";
 import { detectInput, detectPasteLink, isLinkInput } from "../../sources/detect";
 import { tracksFromUrl } from "../../sources/enqueue-url";
 import { persistableHandle } from "../../sources/persist-handle";
-import { makeYoutube } from "../../sources/youtube";
-import { makeSoundcloud } from "../../sources/soundcloud";
-import { makeSpotify } from "../../sources/spotify/adapter";
+import { adapterFor } from "../../sources/resolve-link";
 import {
   clearPartials,
   getPartials,
@@ -27,7 +25,17 @@ import {
   trackDisplayTitle,
 } from "../../util/format";
 import { fuzzyFilter } from "../../util/fuzzy";
-import { WAITING_FOR_TOOLS, type QueueItem } from "../../download/queue";
+import {
+  BOT_GATE,
+  SOURCE_BLOCKING,
+  TOO_MANY_FAILURES,
+  WAITING_FOR_TOOLS,
+  isPermanentTrackError,
+  type QueueItem,
+  type QueueStats,
+} from "../../download/queue";
+import { gatherLists } from "../../download/gather";
+import { listingError, shortError } from "../../download/reason";
 import { sanitizeName } from "../../ytdlp/args";
 import type { SourceAdapter, SourcePlaylist } from "../../sources/types";
 import { SOURCE_LABELS, type SourceId } from "../../library/types";
@@ -46,7 +54,11 @@ type Step =
   | { name: "queue" }
   | { name: "empty"; label: string; source: SourceId }
   | { name: "info"; message: string }
-  | { name: "error"; message: string; source?: SourceId };
+  /** `again` reruns what failed, when it was a listing and not the input. */
+  | { name: "error"; message: string; source?: SourceId; again?: () => void };
+
+const errorText = (e: unknown): string =>
+  e instanceof Error ? e.message : String(e);
 
 const SOURCES: {
   id: SourceId;
@@ -151,6 +163,13 @@ function menuNameWidth(): number {
   return Math.max(...SOURCES.map((s) => s.name.length));
 }
 
+/**
+ * Widest a list row grows. Rows pin their detail to the right edge, and on a
+ * wide pane that edge drifted a hundred columns or more from the title it
+ * describes. The summary line stays uncapped: its counts need the room.
+ */
+const ROW_WIDTH = 72;
+
 // ── Queue item rendering ────────────────────────────────────────────────
 
 // Partial on purpose: if the queue gains a new status later, we fall back to a
@@ -175,36 +194,45 @@ const MARK_COLOR: Partial<Record<QueueItem["status"], keyof typeof COLOR>> = {
 };
 
 /**
- * A calm, human reason for the row's right edge. Raw tool output (exit codes,
- * stderr dumps) never reaches the screen: we bucket the few causes a user can
- * actually do something about and fall back to a generic phrase, since "f
- * Retry" is the answer to almost all of them anyway.
+ * Why the queue parked, named. These ask different things of the user, and one
+ * umbrella label ("rate limited") for all of them is worse than useless: it
+ * describes a cause that often isn't happening and sends people to look at
+ * their connection when the real answer is elsewhere. One short clause each:
+ * the banner is one line and the user is mid-download.
  */
-function shortError(e?: string): string {
-  if (!e) return "couldn't save";
-  const m = e.toLowerCase();
-  if (m.includes("missing on disk")) return "file didn't save";
-  if (m.includes("drm")) return "DRM protected";
-  if (
-    m.includes("unavailable") ||
-    m.includes("private") ||
-    m.includes("removed") ||
-    m.includes("not exist") ||
-    m.includes("404")
-  )
-    return "track unavailable";
-  if (m.includes("sign in") || m.includes("login") || m.includes("age"))
-    return "needs sign-in";
-  if (m.includes("403") || m.includes("forbidden")) return "blocked, retry later";
-  if (
-    m.includes("timed out") ||
-    m.includes("timeout") ||
-    m.includes("network") ||
-    m.includes("connection") ||
-    m.includes("getaddrinfo")
-  )
-    return "network hiccup";
-  return "couldn't save";
+function pausedReason(reason: string): string {
+  if (reason === WAITING_FOR_TOOLS) return "Waiting on ffmpeg";
+  if (reason === BOT_GATE) return "Bot check, wait a while";
+  if (reason === SOURCE_BLOCKING) return "Source keeps refusing downloads, on hold";
+  if (reason === TOO_MANY_FAILURES) return "Too many failures in a row, on hold";
+  return "Rate-limited, wait a while";
+}
+
+/** What a row says on its right: progress, state, or a calm reason. */
+function rowDetail(item: QueueItem): string {
+  switch (item.status) {
+    case "downloading": {
+      // Ahead of the percent: the failed attempt's number reads as a stall
+      // for the whole backoff, which can run half a minute.
+      if (item.retrying) return "retrying…";
+      const speed = formatBytesPerSec(item.speed);
+      return item.percent > 0 || speed
+        ? `${Math.round(item.percent)}%${speed ? `  ${speed}` : ""}`
+        : "starting…";
+    }
+    case "pending":
+      return "queued";
+    case "paused":
+      return item.percent > 0 ? `paused ${Math.round(item.percent)}%` : "paused";
+    case "done":
+      return item.unverifiedMatch ? "saved, unverified" : "saved";
+    case "skipped":
+      return "already saved";
+    case "error":
+      return shortError(item.error);
+    case "canceled":
+      return "canceled";
+  }
 }
 
 /**
@@ -212,49 +240,18 @@ function shortError(e?: string): string {
  * truncated to whatever space is left, and a right-aligned detail that never
  * shrinks. Errors stay short so nothing ever wraps.
  */
-function QueueRow({ item }: { item: QueueItem }) {
-  let detail = "";
-  let detailColor: string | undefined;
-  let detailDim = true;
-  switch (item.status) {
-    case "downloading": {
-      const speed = formatBytesPerSec(item.speed);
-      detail =
-        item.percent > 0 || speed
-          ? `${Math.round(item.percent)}%${speed ? `  ${speed}` : ""}`
-          : "starting…";
-      detailDim = false;
-      break;
-    }
-    case "pending":
-      detail = "queued";
-      break;
-    case "paused":
-      detail =
-        item.percent > 0 ? `paused ${Math.round(item.percent)}%` : "paused";
-      break;
-    case "done":
-      detail = item.unverifiedMatch ? "saved, unverified" : "saved";
-      break;
-    case "skipped":
-      detail = "already saved";
-      break;
-    case "error":
-      // Failed rows stay quiet: a dimmed rose mark and reason, not a wall of
-      // red. The header's failed count + "f Retry" carry the call to action.
-      detail = shortError(item.error);
-      detailColor = COLOR.bad;
-      break;
-    case "canceled":
-      detail = "canceled";
-      break;
-  }
+function QueueRow({ item, detail }: { item: QueueItem; detail: string }) {
   const active = item.status === "downloading";
+  // Failed rows stay quiet: a dimmed rose mark and reason, not a wall of red.
+  // The header's failed count (and f Retry, when any could work) carry the
+  // call to action.
   const quiet = item.status === "error";
+  // Rose is for a failure a retry can fix. A dead track just goes dim.
+  const rose = quiet && !isPermanentTrackError(item.error ?? "");
   return (
     <Box>
       <Text
-        color={MARK_COLOR[item.status] && COLOR[MARK_COLOR[item.status]!]}
+        color={quiet && !rose ? undefined : MARK_COLOR[item.status] && COLOR[MARK_COLOR[item.status]!]}
         dimColor={quiet || !MARK_COLOR[item.status]}
       >
         {`${MARK[item.status] ?? ICON.pending} `}
@@ -265,7 +262,7 @@ function QueueRow({ item }: { item: QueueItem }) {
         </Text>
       </Box>
       <Box flexShrink={0} marginLeft={2}>
-        <Text color={detailColor} dimColor={detailDim}>
+        <Text color={rose ? COLOR.bad : undefined} dimColor={!active}>
           {detail}
         </Text>
       </Box>
@@ -285,8 +282,8 @@ function partialNoticeText(partials: PartialNotice[]): string {
 }
 
 // Live rows sort to the top so at offset 0 the list follows the action;
-// failures sink to the bottom (the header count, f Retry, and the banner
-// carry them) instead of burying the queue under red rows.
+// failures sink to the bottom, grouped by reason (the header count, f Retry,
+// and the banner carry them) instead of burying the queue under red rows.
 const STATUS_ORDER: Record<QueueItem["status"], number> = {
   downloading: 0,
   paused: 1,
@@ -297,20 +294,44 @@ const STATUS_ORDER: Record<QueueItem["status"], number> = {
   canceled: 5,
 };
 
-function QueueView() {
+/**
+ * A batch is live while anything is unfinished, or while playlists are still
+ * being listed: between two of them nothing may be in flight, and that is not
+ * the batch ending.
+ */
+function isLive(s: QueueStats): boolean {
+  return s.downloading + s.pending + s.paused > 0 || s.gathering;
+}
+
+/**
+ * The batch on screen. Live, it owns the pane: progress, the scrolling rows,
+ * the commands. Settled, it shrinks to a receipt (the outcome line and the
+ * rows worth a second look) above the source picker, so a finished download
+ * never parks you on its failures.
+ */
+function QueueView({ receipt = false }: { receipt?: boolean }) {
   const { queue, region, listRows } = useStore();
   const items = useQueueItems(queue);
   const s = queue.stats();
+  // Failures that are the track's own fault (removed, private, copy-protected).
+  // They get a dim count of their own, and only F tries them again.
+  const unavailable = s.failed - s.retryable;
   const focused = region === "content";
   const [offset, setOffset] = useState(0);
 
   // Sorting thousands of rows is the queue's hot path: items' identity only
   // changes when useQueueItems publishes (at most every 200 ms), so key the
-  // sort on it instead of re-running on every render in between.
+  // sort on it instead of re-running on every render in between. A row left
+  // alone from memory is old news and stays off the list; the count covers it.
   const sortedItems = useMemo(
     () =>
-      [...items].sort(
-        (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status],
+      items.filter((i) => !i.remembered).sort(
+        (a, b) =>
+          STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
+          // Failures cluster by reason so each run can state it once.
+          (a.status === "error"
+            ? shortError(a.error).localeCompare(shortError(b.error))
+            : 0),
       ),
     [items],
   );
@@ -320,39 +341,53 @@ function QueueView() {
   // beyond that is the progress block (2 extra rows), the rate-limit banner,
   // and the command hints, which we shed first on squashed terminals.
   const showCmds = listRows >= 6;
-  // At most one banner renders at a time (rate-limit wins), so both share
-  // the same 2-row reservation.
-  const banner = s.rateLimited || Boolean(s.failingSource);
+  // A halt shows only while it holds rows: after a cancel, or a streak that
+  // tripped on the batch's last track, nothing is on hold.
+  const halted = s.rateLimited && s.paused > 0;
+  // A receipt shares the pane with the picker, so on a squashed terminal the
+  // notice goes before the picker can overflow.
+  const roomForNotice = !receipt || listRows >= 7;
+  // At most one banner renders at a time (the halt wins, pacing comes last),
+  // so all three share the same 2-row reservation.
+  const banner =
+    roomForNotice && (halted || Boolean(s.failingSource) || s.pacing);
   // A cut-short note shares the banner's 2-row reservation: the rate-limit /
   // failing-source banner wins when both could show, so the note only appears
   // when no banner is up, and the row budget never needs a third slot.
   const partials = getPartials();
-  const showPartials = !banner && partials.length > 0;
-  const height = Math.max(
-    1,
-    listRows - 2 - (banner || showPartials ? 2 : 0) - (showCmds ? 2 : 0),
-  );
-  const maxOffset = Math.max(0, sortedItems.length - height);
-  const start = Math.min(offset, maxOffset);
-  const windowed = sortedItems.slice(start, start + height);
+  const showPartials = roomForNotice && !banner && partials.length > 0;
+  const notice = banner || showPartials ? 2 : 0;
+  // The receipt's rows fit around the picker (its three sources, its hint and
+  // the gaps between); whatever doesn't fit is counted on a last line instead.
+  const height = receipt
+    ? Math.max(0, listRows - 6 - notice)
+    : Math.max(1, listRows - 2 - notice - (showCmds ? 2 : 0));
+  const more =
+    receipt && height > 0 && sortedItems.length > height
+      ? sortedItems.length - (height - 1)
+      : 0;
+  const rows = more > 0 ? height - 1 : height;
+  const maxOffset = Math.max(0, sortedItems.length - rows);
+  const start = receipt ? 0 : Math.min(offset, maxOffset);
+  const windowed = sortedItems.slice(start, start + rows);
 
   // Every command acts on the whole queue (never a single track, which confused
   // people). Each key is a no-op unless it would do something. These avoid the
   // global player keys handled in App (space k, j l ← →, n p r s, + - , .).
   useInput(
     (input, key) => {
-      if (input === "[") {
+      if (input === "f") {
+        if (s.retryable > 0) queue.retryFailed();
+      } else if (input === "F") {
+        if (unavailable > 0) queue.retryFailed(true);
+      } else if (receipt) {
+        // Every other key belongs to the picker below.
+      } else if (input === "[") {
         if (s.downloading + s.pending > 0) queue.pauseAll();
       } else if (input === "]") {
         if (s.paused > 0) queue.resumeAll();
       } else if (input === "c") {
-        if (s.downloading + s.pending + s.paused > 0) queue.cancelAll();
-      } else if (key.return) {
-        // A settled batch's summary is dismissed with ↵: clearing it empties
-        // the queue, which lands back on the add-music view.
-        if (s.downloading + s.pending + s.paused === 0) queue.clearFinished();
-      } else if (input === "f") {
-        if (s.failed > 0) queue.retryFailed();
+        if (isLive(s)) queue.cancelAll();
       } else if (key.upArrow) {
         setOffset(Math.max(0, start - 1));
       } else if (key.downArrow) {
@@ -374,21 +409,59 @@ function QueueView() {
     return null;
   }
 
-  const active = s.downloading > 0 || s.pending > 0;
+  // Still gathering counts as active: between two playlists nothing may be in
+  // flight, and calling that "All done" was wrong for the rest of the gather.
+  const active = s.downloading > 0 || s.pending > 0 || s.gathering;
+  // "Stopped" once any of it was canceled: "Done" there read as if the whole
+  // batch ran. "All done" means nothing failed; "Done" means read the counts
+  // next to it. It used to say "some failed", which turned into a joke on a
+  // batch where every single track failed.
   const title = active
     ? "Downloading"
     : s.paused
       ? "Paused"
-      : s.failed
-        ? "Done, some failed"
-        : s.canceled > 0 && s.done + s.skipped === 0
-          ? "Canceled"
+      : s.canceled
+        ? "Stopped"
+        : s.retryable
+          ? "Done"
           : "All done";
   const saved = s.done + s.skipped;
-  const batchBreakdown =
-    s.inputTotal > s.total || s.alreadySaved > 0
-      ? `${s.inputTotal.toLocaleString()} tracks  ${ICON.dot}  ${s.alreadySaved.toLocaleString()} already saved  ${ICON.dot}  ${s.newTracks.toLocaleString()} new`
-      : `${saved.toLocaleString()} of ${s.total.toLocaleString()} saved`;
+  // Out of the tracks that could be saved: an unavailable one never could.
+  const savable = s.total - unavailable;
+  // One segment per number that says something. A zero-valued chunk is noise,
+  // and the raw input total only ever differed from `total` by in-batch
+  // duplicates it never explained on screen. The saved count always leads, so
+  // the outcome is stated instead of left as arithmetic for the reader.
+  const counts: { text: string; color?: string; dim: boolean }[] = [];
+  if (savable > 0)
+    counts.push({
+      text: `${saved.toLocaleString()} of ${savable.toLocaleString()} saved`,
+      dim: true,
+    });
+  if (s.alreadySaved > 0)
+    counts.push({
+      text: `${s.alreadySaved.toLocaleString()} already saved`,
+      dim: true,
+    });
+  if (s.paused > 0)
+    counts.push({
+      text: `${s.paused.toLocaleString()} paused`,
+      color: COLOR.warn,
+      dim: false,
+    });
+  if (s.retryable > 0)
+    counts.push({
+      text: `${s.retryable.toLocaleString()} failed`,
+      color: COLOR.bad,
+      dim: true,
+    });
+  if (unavailable > 0)
+    counts.push({
+      text: `${unavailable.toLocaleString()} unavailable`,
+      dim: true,
+    });
+  if (s.canceled > 0)
+    counts.push({ text: `${s.canceled.toLocaleString()} canceled`, dim: true });
 
   // Only surface commands that would actually do something right now, so the
   // footer stays a short contextual hint instead of a wall of every key. Nav
@@ -396,21 +469,19 @@ function QueueView() {
   const cmds: { key: string; label: string }[] = [];
   if (s.downloading + s.pending > 0) cmds.push({ key: "[", label: "Pause" });
   if (s.paused > 0) cmds.push({ key: "]", label: "Resume" });
-  if (s.failed > 0) cmds.push({ key: "f", label: "Retry" });
-  if (s.downloading + s.pending + s.paused > 0)
-    cmds.push({ key: "c", label: "Cancel" });
-  else cmds.push({ key: "↵", label: "Done" });
+  // Only failures a retry could fix: a DRM or removed track fails the same
+  // way every time this session. F takes those too, for when something
+  // outside has changed.
+  if (s.retryable > 0) cmds.push({ key: "f", label: "Retry" });
+  if (unavailable > 0) cmds.push({ key: "F", label: "Retry all" });
+  if (isLive(s)) cmds.push({ key: "c", label: "Cancel" });
 
   return (
     <Box flexDirection="column">
-      {s.rateLimited ? (
+      {halted ? (
         <Box marginBottom={1}>
           <Text color={COLOR.warn} wrap="truncate-end">
-            {`${ICON.warn} ${
-              s.rateLimitReason === WAITING_FOR_TOOLS
-                ? "Waiting for the audio engine (install ffmpeg if this persists)"
-                : "Rate-limited, wait a while"
-            }  ${ICON.dot}  ] resumes`}
+            {`${ICON.warn} ${pausedReason(s.rateLimitReason)}  ${ICON.dot}  ] resumes`}
           </Text>
         </Box>
       ) : s.failingSource ? (
@@ -418,7 +489,15 @@ function QueueView() {
         // means the downloader broke, not the tracks; say so once, calmly.
         <Box marginBottom={1}>
           <Text color={COLOR.warn} wrap="truncate-end">
-            {`${ICON.warn} ${s.failingSource} downloads keep failing  ${ICON.dot}  the downloader may be out of date  ${ICON.dot}  restart Music CLI to update it`}
+            {`${ICON.warn} ${s.failingSource} keeps failing  ${ICON.dot}  restart Music CLI to update the downloader`}
+          </Text>
+        </Box>
+      ) : s.pacing ? (
+        // The gaps between YouTube downloads are deliberate; unexplained,
+        // they read as a hang.
+        <Box marginBottom={1}>
+          <Text dimColor wrap="truncate-end">
+            Pacing YouTube to stay under its limit
           </Text>
         </Box>
       ) : null}
@@ -440,45 +519,68 @@ function QueueView() {
           <Text bold color={focused ? COLOR.accent : undefined}>
             {title}
           </Text>
-          <Text dimColor>
-            {`  ${ICON.dot}  ${batchBreakdown}`}
-          </Text>
-          {s.paused ? (
-            <Text color={COLOR.warn}>{`  ${ICON.dot}  ${s.paused.toLocaleString()} paused`}</Text>
-          ) : null}
-          {s.failed ? (
-            <Text color={COLOR.bad} dimColor>
-              {`  ${ICON.dot}  ${s.failed} failed`}
+          {counts.map((c) => (
+            <Text key={c.text}>
+              <Text dimColor>{`  ${ICON.dot}  `}</Text>
+              <Text color={c.color} dimColor={c.dim}>
+                {c.text}
+              </Text>
             </Text>
-          ) : null}
-          {s.canceled ? (
-            <Text dimColor>{`  ${ICON.dot}  ${s.canceled} canceled`}</Text>
-          ) : null}
+          ))}
         </Text>
       </Box>
 
-      <Box marginTop={1} marginBottom={1}>
-        <Box width={24}>
-          <GradientBar pct={s.overallPercent} width={24} />
+      {/* Once there is an estimate it reads as text; before there is one the
+          spinner stands in for the word "estimating", so waiting looks like
+          motion. It renders a Box, so that case sits beside the bar rather
+          than inside the Text. A receipt has no bar: its counts are final. */}
+      {receipt ? null : (
+        <Box marginTop={1} marginBottom={1}>
+          <Box width={24}>
+            <GradientBar pct={s.overallPercent} width={24} />
+          </Box>
+          <Text dimColor>{`  ${s.overallPercent}%`}</Text>
+          {active ? (
+            s.etaSeconds !== undefined ? (
+              <Text dimColor>
+                {`  ${ICON.dot}  ~${formatEtaShort(s.etaSeconds)} left`}
+              </Text>
+            ) : (
+              <>
+                <Text dimColor>{`  ${ICON.dot}  `}</Text>
+                <Spinner />
+              </>
+            )
+          ) : null}
         </Box>
-        <Text dimColor>
-          {`  ${s.overallPercent}%${
-            active
-              ? s.etaSeconds !== undefined
-                ? `  ${ICON.dot}  ~${formatEtaShort(s.etaSeconds)} left`
-                : `  ${ICON.dot}  estimating…`
-              : ""
-          }`}
-        </Text>
+      )}
+
+      <Box
+        flexDirection="column"
+        maxWidth={ROW_WIDTH}
+        marginTop={receipt && windowed.length + more > 0 ? 1 : 0}
+      >
+        {windowed.map((item, i) => {
+          const detail = rowDetail(item);
+          // A run of one reason says it once. Spaces, not nothing, so the
+          // titles beside it still truncate at the same column; live rows
+          // always show their progress.
+          const ditto =
+            i > 0 &&
+            item.status !== "downloading" &&
+            detail === rowDetail(windowed[i - 1]!);
+          return (
+            <QueueRow
+              key={item.id}
+              item={item}
+              detail={ditto ? " ".repeat(detail.length) : detail}
+            />
+          );
+        })}
+        {more > 0 ? <Text dimColor>{`  +${more} more`}</Text> : null}
       </Box>
 
-      <Box flexDirection="column">
-        {windowed.map((item) => (
-          <QueueRow key={item.id} item={item} />
-        ))}
-      </Box>
-
-      {showCmds ? (
+      {showCmds && !receipt ? (
         <Box marginTop={1}>
           <Text wrap="truncate-end">
             {cmds.map((c, i) => (
@@ -544,7 +646,7 @@ function SingleListConfirm({
   );
 
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" maxWidth={ROW_WIDTH}>
       <Box>
         <Text color={COLOR.accent}>{focused ? `${ICON.pointer} ` : "  "}</Text>
         <Box flexGrow={1} minWidth={0}>
@@ -723,7 +825,7 @@ export function PlaylistPicker({
       : `↵ Download highlighted  ${ICON.dot}  Space picks several`;
 
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" maxWidth={ROW_WIDTH}>
       {/* Truncate, never wrap: a wrapped line adds a row the height budget
           didn't reserve, which overflows the body and corrupts the redraw. */}
       {showStatus ? (
@@ -894,15 +996,27 @@ export function Download() {
   const focused = region === "content";
   // Subscribe to queue updates so the stats snapshot below stays fresh.
   useQueueItems(queue);
-  const total = queue.stats().total;
-  // Any queue at all (even a finished one) is worth landing on: a completed
-  // batch shows its "all done" summary until the user clears it or moves on,
-  // instead of bouncing back to the source picker mid-glance.
+  const s = queue.stats();
+  const total = s.total;
   const hasItems = total > 0;
+  // A batch owns the screen only while it is live. Settled, it becomes a
+  // receipt above the picker (see QueueView), so finishing hands the screen
+  // back instead of parking on a summary that has to be dismissed.
+  const live = isLive(s);
   const [step, setStep] = useState<Step>(() =>
     hasItems ? { name: "queue" } : { name: "pick-source" },
   );
   const [filtering, setFiltering] = useState(false);
+
+  /**
+   * A settled batch is a receipt, read once: starting the next batch or
+   * leaving the section retires it, so its tally never bleeds into a new one
+   * and old failures never greet you on the way back in.
+   */
+  function retireReceipt(): void {
+    if (!isLive(queue.stats())) queue.clearFinished();
+  }
+  useEffect(() => () => retireReceipt(), []);
 
   // Welcome pastes and CLI links land here once; consume and clear immediately.
   useEffect(() => {
@@ -924,17 +1038,18 @@ export function Download() {
     }
   }, [step.name, total]);
 
+  // The picker's search field owns every key while open: `e` is a letter
+  // there, and esc closes the search, not the picker.
+  const searching = step.name === "pick-lists" && filtering;
   // The handle prompt is a text field (owns the whole keyboard); the
   // playlist picker only claims space + esc, so the player keys stay live on it.
   const capture: CaptureMode = !focused
     ? "none"
-    : step.name === "need-handle"
+    : step.name === "need-handle" || searching
       ? "text"
-      : step.name === "pick-lists" && filtering
-        ? "text"
-        : step.name === "pick-lists"
-          ? "picker"
-          : "none";
+      : step.name === "pick-lists"
+        ? "picker"
+        : "none";
   useEffect(() => {
     setCaptureMode(capture);
     return () => setCaptureMode("none");
@@ -948,14 +1063,8 @@ export function Download() {
       } else if (input === "e" && step.name === "pick-lists")
         setStep({ name: "need-handle", source: step.adapter.id });
     },
-    { isActive: capture !== "none" },
+    { isActive: capture !== "none" && !searching },
   );
-
-  function adapterFor(source: SourceId, value: string): SourceAdapter {
-    if (source === "youtube") return makeYoutube(value);
-    if (source === "soundcloud") return makeSoundcloud(value);
-    return makeSpotify(value);
-  }
 
   function savedValue(source: SourceId): string | undefined {
     if (source === "youtube") return config.youtubeHandle;
@@ -978,8 +1087,9 @@ export function Download() {
     } catch (e) {
       setStep({
         name: "error",
-        message: e instanceof Error ? e.message : String(e),
+        message: listingError(errorText(e), adapter.label),
         source: adapter.id,
+        again: () => void loadLists(adapter, handle),
       });
     }
   }
@@ -998,6 +1108,7 @@ export function Download() {
         });
         return;
       }
+      retireReceipt();
       const r = queue.enqueue(
         tracks.map((t) => ({
           source,
@@ -1015,10 +1126,12 @@ export function Download() {
               : "Nothing new to download.",
         });
     } catch (e) {
+      const site = source === "link" ? "That site" : SOURCE_LABELS[source];
       setStep({
         name: "error",
-        message: e instanceof Error ? e.message : String(e),
+        message: listingError(errorText(e), site),
         source,
+        again: () => void enqueuePaste(source, url),
       });
     }
   }
@@ -1111,68 +1224,40 @@ export function Download() {
       gather: { done: 0, total: sel.length },
     });
 
-    // Enumerate the selected lists concurrently and enqueue each one's tracks the
-    // moment they're ready, so downloads start within seconds instead of waiting
-    // for every list to be fetched first. The queue view takes over as soon as the
-    // first songs land; the remaining lists keep streaming in behind it.
-    //
-    // The gather runs in the background after the UI moves on to the queue, so a
-    // mid-gather Cancel must stop it: otherwise each set that finishes loading
-    // would re-enqueue (and revive) the just-canceled queue. The queue hands us
-    // an abort signal; cancelAll/clearAll trip it and we bail before enqueuing.
-    const signal = queue.beginGather();
+    // The queue view takes over as soon as the first songs land; the remaining
+    // lists keep streaming in behind it (see gatherLists).
+    retireReceipt();
     clearPartials();
-    let gathered = 0;
-    let addedAny = false;
-    let firstError: string | undefined;
-    let cursor = 0;
-    const worker = async (): Promise<void> => {
-      while (cursor < sel.length) {
-        if (signal.aborted) return;
-        const pl = sel[cursor++]!;
-        try {
-          const tracks = await adapter.listTracks(pl);
-          if (signal.aborted) return; // canceled mid-fetch: don't revive the queue
-          if (tracks.length > 0) {
-            const r = queue.enqueue(
-              tracks.map((t) => ({
-                source: adapter.id,
-                sourceLabel: adapter.label,
-                track: t,
-              })),
-            );
-            if (r.added > 0) addedAny = true;
-          }
-        } catch (e) {
-          firstError ??= e instanceof Error ? e.message : String(e);
-        }
-        gathered++;
-        setStep((prev) =>
-          prev.name === "adding"
-            ? { name: "adding", gather: { done: gathered, total: sel.length } }
-            : prev
-        );
-      }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(5, sel.length) }, () => worker()),
+    const r = await gatherLists(queue, adapter, sel, (done, total) =>
+      setStep((prev) =>
+        prev.name === "adding"
+          ? { name: "adding", gather: { done, total } }
+          : prev
+      ),
     );
 
-    if (signal.aborted) return; // canceled: leave the queue view's state alone
+    if (r.aborted) return; // canceled: leave the queue view's state alone
     if (queue.stats().total === 0) {
       // Nothing landed in the queue: everything was a duplicate, or every list
       // failed to enumerate.
       setStep(
-        firstError && !addedAny
-          ? { name: "error", message: firstError, source: adapter.id }
+        r.firstError && r.added === 0
+          ? {
+              name: "error",
+              message: listingError(r.firstError, adapter.label),
+              source: adapter.id,
+              again: () => void onSubmitLists(adapter, lists, selectedIds),
+            }
           : { name: "info", message: "Nothing new to download." },
       );
     }
   }
 
   /** Options that turn a dead-end (empty/error) into something actionable. */
-  function retryOptions(source?: SourceId) {
+  function retryOptions(source?: SourceId, again = false) {
     const opts: { label: string; value: string }[] = [];
+    // First, because a failed listing is most often the site having a moment.
+    if (again) opts.push({ label: "Try again", value: "again" });
     if (source)
       opts.push({
         label: "Try a different handle",
@@ -1183,14 +1268,17 @@ export function Download() {
   }
 
   function onRetry(value: string, source?: SourceId): void {
-    if (value === "handle" && source)
+    if (value === "again" && step.name === "error") step.again?.();
+    else if (value === "handle" && source)
       setStep({ name: "need-handle", source });
     else setStep({ name: "pick-source" });
   }
 
   // ── Queue step ──────────────────────────────────────────────────────
 
-  if (step.name === "queue") {
+  // Only a live batch takes the pane. A settled one falls through to the
+  // picker below, which carries it as a receipt.
+  if (live && (step.name === "queue" || step.name === "pick-source")) {
     return <QueueView />;
   }
 
@@ -1331,7 +1419,7 @@ export function Download() {
         <Box marginTop={1}>
           <Select
             isDisabled={!focused}
-            options={retryOptions(step.source)}
+            options={retryOptions(step.source, Boolean(step.again))}
             onChange={(v) => onRetry(v, step.source)}
           />
         </Box>
@@ -1343,16 +1431,28 @@ export function Download() {
 
   return (
     <Box flexDirection="column">
-      <PageIntro
-        title="Download"
-        hint={`No login  ${ICON.dot}  everything stays local`}
-        focused={focused}
-      />
+      {hasItems ? (
+        // The last batch's outcome takes the intro's place, so there is
+        // nothing to dismiss before the next download.
+        <Box marginBottom={1}>
+          <QueueView receipt />
+        </Box>
+      ) : (
+        <PageIntro
+          title="Download"
+          hint={`No login  ${ICON.dot}  everything stays local`}
+          focused={focused}
+        />
+      )}
       <DownloadHub
         onPickSource={onPickSource}
         onPaste={(raw) => void handleIncomingLink(raw)}
       />
-      <FooterHint>{`↑↓ Move  ${ICON.dot}  ↵ Choose`}</FooterHint>
+      <FooterHint>
+        {`↑↓ Move  ${ICON.dot}  ↵ Choose${
+          hasItems && s.retryable > 0 ? `  ${ICON.dot}  f Retry` : ""
+        }${hasItems && s.failed > s.retryable ? `  ${ICON.dot}  F Retry all` : ""}`}
+      </FooterHint>
     </Box>
   );
 }
